@@ -1,0 +1,20 @@
+# Build
+build/
+cmake-build-*/
+compile_commands.json
+
+# Experiment outputs
+repro/results/
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+
+# Misc
+*.o
+*.a
+*.log
+*.pid

@@ -1,0 +1,74 @@
+// Thread Combining Queue — MCS-like leader/follower with true handoff (§4.2)
+#pragma once
+
+#include "common.hpp"
+
+#include <infiniband/verbs.h>
+
+#include <atomic>
+#include <cstdint>
+
+namespace flock {
+
+struct TcqNode {
+  std::atomic<TcqNode*> next{nullptr};
+
+  const void*  payload     = nullptr;
+  uint32_t     payload_len = 0;
+  uint16_t     thread_id   = 0;
+  uint16_t     rpc_id      = 0;
+  uint32_t     seq_id      = 0;
+
+  ibv_send_wr* mem_wr = nullptr;
+  enum class Kind : uint8_t { Rpc, Memory } kind = Kind::Rpc;
+
+  std::atomic<bool> copy_done{false};
+  std::atomic<bool> slot_ready{false};
+  char*             slot_ptr = nullptr;
+  uint32_t          slot_off = 0;
+
+  std::atomic<bool> done{false};
+  // §4.2 true handoff: previous leader promotes this node as new leader
+  std::atomic<bool> promote_leader{false};
+
+  std::atomic<bool> resp_ready{false};
+  void*             resp_buf = nullptr;
+  uint32_t          resp_len = 0;
+  uint32_t          resp_cap = 0;
+};
+
+class ThreadCombiningQueue {
+public:
+  bool enqueue(TcqNode* self) {
+    self->next.store(nullptr, std::memory_order_relaxed);
+    self->copy_done.store(false, std::memory_order_relaxed);
+    self->slot_ready.store(false, std::memory_order_relaxed);
+    self->done.store(false, std::memory_order_relaxed);
+    self->promote_leader.store(false, std::memory_order_relaxed);
+    TcqNode* prev = tail_.exchange(self, std::memory_order_acq_rel);
+    if (prev == nullptr)
+      return true;
+    prev->next.store(self, std::memory_order_release);
+    return false;
+  }
+
+  TcqNode* swing_or_next(TcqNode* last) {
+    TcqNode* expected = last;
+    if (tail_.compare_exchange_strong(expected, nullptr,
+                                      std::memory_order_acq_rel,
+                                      std::memory_order_acquire)) {
+      return nullptr;
+    }
+    TcqNode* n = nullptr;
+    while ((n = last->next.load(std::memory_order_acquire)) == nullptr)
+      cpu_relax();
+    return n;
+  }
+
+  void reset() { tail_.store(nullptr, std::memory_order_relaxed); }
+
+private:
+  std::atomic<TcqNode*> tail_{nullptr};
+};
+
+} // namespace flock
