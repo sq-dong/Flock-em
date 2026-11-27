@@ -129,7 +129,9 @@ struct ThreadLocalCtx {
     void*                    buf = nullptr;
     uint32_t                 cap = 0;
     uint32_t                 len = 0;
-    bool                     ready = false;
+    // Atomic so waiters can observe delivery without holding mu (o=1
+    // busy-drain path). Still set under mu when used with the CV path.
+    std::atomic<bool>        ready{false};
     Slot*                    slot = nullptr;
     std::mutex               mu;
     std::condition_variable  cv;
@@ -183,8 +185,8 @@ public:
   std::vector<std::unique_ptr<QpEndpoint>> qps;
   std::array<RpcHandler, kMaxHandlers> handlers{};
 
-  std::mutex thr_mu;
-  std::array<ThreadLocalCtx*, kMaxThreads> threads{};
+  std::mutex thr_mu; // publish/iterate; hot drain uses atomic load
+  std::array<std::atomic<ThreadLocalCtx*>, kMaxThreads> threads{};
   std::atomic<uint16_t> next_tid{0};
   std::vector<uint32_t> tid_to_qp;
 
@@ -193,11 +195,23 @@ public:
   std::unique_ptr<QpScheduler> owned_sched;
 
   std::atomic<bool> run_bg{false};
+  // Server: last time poll_requests_one handled a real RPC (ns, steady).
+  // Peer-close must not stop workers while the client is still active —
+  // false/early FIN peeks under fig11 L1024 tore down live senders (21/23).
+  std::atomic<uint64_t> last_req_ns{0};
+  std::atomic<uint32_t> fin_hints{0};
   std::thread bg_thread;
   std::thread resp_disp;
   std::thread req_disp; // legacy single dispatcher (unused when per-qp)
   std::vector<std::thread> req_disp_qps; // §4.3 one dispatcher per QP
   std::vector<std::thread> rpc_workers;
+
+  // Server: credit ACKs deferred when resp ring was full (retry in poll_credits).
+  struct DeferredAck {
+    QpEndpoint* ep = nullptr;
+    uint32_t    grant = 0;
+  };
+  std::vector<DeferredAck> deferred_acks_;
 
   // Worker pool queue
   std::mutex              job_mu;
@@ -241,6 +255,9 @@ public:
   void request_credits(QpEndpoint* ep);
   void maybe_renew_credits(QpEndpoint* ep);
   bool refresh_remote_head(QpEndpoint* ep); // RDMA Read Head (§4.1)
+  // Client: drain resp rings + renew credits (unstick livelocks when bg starved).
+  void client_make_progress();
+  bool post_credit_ack(QpEndpoint* ep, uint32_t grant);
 
   bool send_coalesced_resp(QpEndpoint* ep, const std::vector<RpcRequest>& reqs,
                            const std::vector<RpcResponse>& resps,

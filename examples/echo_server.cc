@@ -23,7 +23,8 @@ int main(int argc, char** argv) {
   cfg.max_active_qps = 256;
   // 0 = full echo. Paper §8.3.2 fig11: large requests get 64B responses.
   uint32_t resp_cap = 0;
-  const char* ready_file = "/tmp/flock_server.ready";
+  // Prefer a shared NFS path so remote paper_bench children can wait on it.
+  const char* ready_file = "/home/dongshuqi/Flock/repro/results/server.ready";
 
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--dev") == 0 && i + 1 < argc)

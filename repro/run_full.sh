@@ -22,6 +22,8 @@ paper_qps() {
   else
     local q=$((max_aqp / clients))
     [[ "$q" -lt 1 ]] && q=1
+    # Paper share ≈ MAX_AQP/clients (11 at 23-way). t48 must work at this
+    # QP count — do not bump to 16 as a workaround.
     echo "$q"
   fi
 }

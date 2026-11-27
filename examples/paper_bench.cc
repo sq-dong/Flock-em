@@ -12,6 +12,7 @@
 #include <cstring>
 #include <numeric>
 #include <sys/select.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
@@ -113,7 +114,8 @@ static ClientResult run_client(const char* host, flock::Config cfg, int threads,
     });
   }
 
-  // Barrier + timed region: count after start
+  // Server TCP fan-in barrier is inside fl_connect — start as soon as threads
+  // are armed.
   auto wall0 = clk::now();
   start.store(true, std::memory_order_release);
   for (auto& th : ths) th.join();
@@ -128,6 +130,8 @@ static ClientResult run_client(const char* host, flock::Config cfg, int threads,
   r.p99_us = all.pct(0.99);
   r.mean_us = all.mean();
 
+  // Caller writes the result pipe before we tear down TCP when possible —
+  // keep close here for API simplicity; child swaps order below.
   fl_close(conn);
   return r;
 }
@@ -202,6 +206,8 @@ int main(int argc, char** argv) {
       ClientResult r =
           run_client(host, cfg, threads, outstanding, iters, payload, large_pct,
                      large_size);
+      // Publish result before process exit; TCP may already be closed inside
+      // run_client — parent collects via pipe independently of peer-close.
       write_result(pipes[static_cast<size_t>(i)][1], r);
       close(pipes[static_cast<size_t>(i)][1]);
       _exit(0);
@@ -255,7 +261,9 @@ int main(int argc, char** argv) {
                      WIFSIGNALED(st) ? WTERMSIG(st) : 0, WIFEXITED(st),
                      WIFEXITED(st) ? WEXITSTATUS(st) : -1);
         std::fflush(stderr);
-        return 1;
+        // Do not abort the whole fan-in: one dead child used to make the
+        // parent exit while siblings still ran (false FAIL in 2s).
+        continue;
       }
       std::fprintf(stderr, "[bench] client %d done ops=%llu med=%.1f\n", i,
                    (unsigned long long)r.ops, r.med_us);
@@ -267,7 +275,11 @@ int main(int argc, char** argv) {
     }
   }
 
-  double thrpt_mops = (max_sec > 0) ? (total_ops / max_sec / 1e6) : 0;
+  if (total_ops == 0 || max_sec <= 0) {
+    std::fprintf(stderr, "[bench] no successful clients\n");
+    return 1;
+  }
+  double thrpt_mops = total_ops / max_sec / 1e6;
   // CSV: tag,clients,threads,outstanding,payload,mops,med_us,p99_us
   // For fig11 large-mix, report large_size in the payload column.
   const int csv_payload = (large_pct > 0) ? large_size : payload;

@@ -16,12 +16,39 @@ namespace flock {
 static thread_local ThreadLocalCtx* tls_ctx = nullptr;
 
 static void submit_rpc_node(ConnHandle* self, QpEndpoint* ep, TcqNode& node);
+static void follower_park(uint64_t spins);
+
+// Free bytes in a remote ring given peer Head and our Tail (§4.1).
+static uint32_t ring_free_bytes(uint32_t head, uint32_t tail, uint32_t sz) {
+  if (head == tail) return sz - 1;
+  if (head > tail) return head - tail - 1;
+  return sz - tail + head - 1;
+}
+
+// Adopt piggybacked Head only for a forward step within the occupied region
+// [cur → tail). Free-space comparison is wrong after wrap (stale piggy=0
+// looks "emptiest"). Unconditional assign is also wrong under o=1
+// send-before-consume retries (stale piggy regresses Head → false full).
+static void adopt_remote_head(QpEndpoint* ep, uint32_t piggy, uint32_t sz) {
+  const uint32_t cur = ep->remote_head;
+  const uint32_t tail = ep->remote_tail;
+  if (piggy == cur || sz == 0) return;
+  const uint32_t occupied =
+      (tail >= cur) ? (tail - cur) : (sz - cur + tail);
+  if (occupied == 0) return; // empty: peer Head should already equal Tail
+  const uint32_t advance =
+      (piggy >= cur) ? (piggy - cur) : (sz - cur + piggy);
+  // Must not jump past Tail into unwritten space (rejects stale 0 after wrap).
+  if (advance > 0 && advance <= occupied)
+    ep->remote_head = piggy;
+}
 
 // Drain one QP's local_resp ring. Caller must hold ep->resp_mu.
 static int drain_resp_ring(ConnHandle* self, QpEndpoint* ep) {
   int delivered = 0;
   const uint32_t max_coal = self->cfg.max_coalesce;
   const int32_t cap = static_cast<int32_t>(self->cfg.init_credits);
+  const uint32_t sz = self->cfg.ring_bytes;
   while (true) {
     MsgHeader* hdr = ep->local_resp.try_poll();
     if (!hdr) break;
@@ -55,7 +82,7 @@ static int drain_resp_ring(ConnHandle* self, QpEndpoint* ep) {
     }
     ep->credit.active.store(!(hdr->flags & kFlagInactiveQP),
                             std::memory_order_release);
-    ep->remote_head = hdr->head_piggy;
+    adopt_remote_head(ep, hdr->head_piggy, sz);
     if (hdr->num_msgs == 0) {
       ep->local_resp.consume(hdr);
       continue;
@@ -72,10 +99,8 @@ static int drain_resp_ring(ConnHandle* self, QpEndpoint* ep) {
       const char* payload = cursor;
       cursor += meta->data_len;
       ThreadLocalCtx* t = nullptr;
-      {
-        std::lock_guard<std::mutex> g(self->thr_mu);
-        if (meta->thread_id < kMaxThreads) t = self->threads[meta->thread_id];
-      }
+      if (meta->thread_id < kMaxThreads)
+        t = self->threads[meta->thread_id].load(std::memory_order_acquire);
       if (t) {
         ThreadLocalCtx::Pending* p = nullptr;
         {
@@ -93,7 +118,7 @@ static int drain_resp_ring(ConnHandle* self, QpEndpoint* ep) {
               p->slot->resp_len = n;
               p->slot->resp_ready.store(true, std::memory_order_release);
             }
-            p->ready = true;
+            p->ready.store(true, std::memory_order_release);
           }
           p->cv.notify_one();
           ++delivered;
@@ -172,6 +197,7 @@ ConnHandle::ConnHandle() { tid_to_qp.assign(kMaxThreads, 0); }
 
 ConnHandle::~ConnHandle() {
   stop_workers();
+  if (is_server && qp_sched) qp_sched->unregister_sender(sender_id);
   if (conn_fd >= 0) ::close(conn_fd);
   if (listen_fd >= 0) ::close(listen_fd);
   if (app_mr) ibv_dereg_mr(app_mr);
@@ -188,7 +214,8 @@ ConnHandle::~ConnHandle() {
     if (ep->head_scratch_mr) ibv_dereg_mr(ep->head_scratch_mr);
   }
   qps.clear();
-  for (auto* t : threads) delete t;
+  for (auto& slot : threads)
+    delete slot.exchange(nullptr, std::memory_order_relaxed);
   if (owns_device) dev.close();
 }
 
@@ -332,8 +359,8 @@ void ConnHandle::start_workers() {
     if (qp_sched)
       qp_sched->register_sender(sender_id, static_cast<uint32_t>(qps.size()));
     bg_thread = std::thread([this] { server_bg_loop(); });
-    // Four dispatcher shards so a resp-ring stall on one QP group cannot freeze
-    // unrelated QPs (§4.3 request dispatcher; critical under fig11 large msgs).
+    // Four dispatcher shards (not 1:1 with QPs): 23×11 busy-spin threads
+    // tanked fig6 thrpt ~4×. Sharding still limits one stalled QP group.
     const size_t nqp = qps.size();
     constexpr size_t kShards = 4;
     const size_t shard = std::max<size_t>(1, (nqp + kShards - 1) / kShards);
@@ -341,11 +368,19 @@ void ConnHandle::start_workers() {
       const size_t lo = s * shard;
       const size_t hi = std::min(nqp, lo + shard);
       auto loop = [this, lo, hi] {
+        uint32_t idle = 0;
         while (run_bg.load(std::memory_order_acquire)) {
           int n = 0;
           for (size_t i = lo; i < hi; ++i)
             n += poll_requests_one(qps[i].get());
-          if (n == 0) cpu_relax();
+          if (n == 0) {
+            // 23×4 busy-spin shards starve credit bg / peer progress on
+            // overloaded single-host fan-in; yield periodically when idle.
+            if ((++idle & 4095) == 0) std::this_thread::yield();
+            else cpu_relax();
+          } else {
+            idle = 0;
+          }
         }
       };
       if (s == 0) req_disp = std::thread(loop);
@@ -357,9 +392,17 @@ void ConnHandle::start_workers() {
     bg_thread = std::thread([this] { client_bg_loop(); });
     // Do NOT poll send_cq here — the posting thread waits on signaled WCs.
     // Stealing CQEs caused rpc-write CQ timeouts under concurrency.
+    // Dedicated response thread: busy-poll when hot so o=1 waiters (pure CV
+    // sleep) get prompt notify; yield only after sustained idle.
     resp_disp = std::thread([this] {
+      uint32_t idle = 0;
       while (run_bg.load(std::memory_order_acquire)) {
-        if (poll_responses() == 0) cpu_relax();
+        if (poll_responses() == 0) {
+          if ((++idle & 8191) == 0) std::this_thread::yield();
+          else cpu_relax();
+        } else {
+          idle = 0;
+        }
       }
     });
   }
@@ -406,7 +449,7 @@ ThreadLocalCtx* ConnHandle::register_thread() {
   FLOCK_CHECK(ctx->tid < kMaxThreads, "too many threads");
   {
     std::lock_guard<std::mutex> g(thr_mu);
-    threads[ctx->tid] = ctx;
+    threads[ctx->tid].store(ctx, std::memory_order_release);
     ctx->assigned_qp = ctx->tid % static_cast<uint16_t>(qps.size());
     ctx->target_qp = ctx->assigned_qp;
     tid_to_qp[ctx->tid] = ctx->assigned_qp;
@@ -418,7 +461,8 @@ ThreadLocalCtx* ConnHandle::register_thread() {
 // §5.2: new posts follow target_qp; responses match by seq across QPs.
 QpEndpoint* ConnHandle::pick_qp(ThreadLocalCtx* tls) {
   auto is_active = [&](uint32_t qi) -> bool {
-    return qps[qi]->credit.active.load(std::memory_order_acquire);
+    return qi < qps.size() &&
+           qps[qi]->credit.active.load(std::memory_order_acquire);
   };
   auto has_credit = [&](uint32_t qi) -> bool {
     return qps[qi]->credit.credits.load(std::memory_order_acquire) > 0;
@@ -427,22 +471,9 @@ QpEndpoint* ConnHandle::pick_qp(ThreadLocalCtx* tls) {
     if (!is_active(qi)) return 0;
     return has_credit(qi) ? 2 : 1;
   };
-
-  if (tls->migrate_pending.load(std::memory_order_acquire) ||
-      tls->target_qp != tls->assigned_qp) {
-    uint32_t tgt = tls->target_qp;
-    if (tgt < qps.size() && is_active(tgt)) {
-      tls->assigned_qp = tgt;
-      tid_to_qp[tls->tid] = tgt;
-      tls->migrate_pending.store(false, std::memory_order_release);
-    }
-  }
-
-  uint32_t id = tls->assigned_qp;
-  if (id >= qps.size()) id = 0;
-  if (!is_active(id)) {
-    uint32_t best = id;
-    int best_r = 0;
+  auto best_active = [&]() -> uint32_t {
+    uint32_t best = 0;
+    int best_r = -1;
     for (size_t i = 0; i < qps.size(); ++i) {
       int r = qp_rank(static_cast<uint32_t>(i));
       if (r > best_r) {
@@ -450,11 +481,38 @@ QpEndpoint* ConnHandle::pick_qp(ThreadLocalCtx* tls) {
         best = static_cast<uint32_t>(i);
       }
     }
-    if (best_r > 0) {
+    return best;
+  };
+
+  // Live migrate for new posts. If current QP is still healthy, defer
+  // size-based remaps until drained to cut long-run thrash livelocks; always
+  // migrate immediately off an inactive QP.
+  if (tls->migrate_pending.load(std::memory_order_acquire) ||
+      tls->target_qp != tls->assigned_qp) {
+    const bool force = !is_active(tls->assigned_qp);
+    const bool drained =
+        tls->outstanding.load(std::memory_order_acquire) == 0;
+    if (force || drained) {
+      uint32_t tgt = tls->target_qp;
+      if (!is_active(tgt)) tgt = best_active();
+      if (is_active(tgt)) {
+        tls->assigned_qp = tgt;
+        tls->target_qp = tgt;
+        tid_to_qp[tls->tid] = tgt;
+        tls->migrate_pending.store(false, std::memory_order_release);
+      }
+    }
+  }
+
+  uint32_t id = tls->assigned_qp;
+  if (id >= qps.size()) id = 0;
+  if (!is_active(id)) {
+    uint32_t best = best_active();
+    if (qp_rank(best) > 0) {
       id = best;
       tls->assigned_qp = id;
-      if (!tls->migrate_pending.load(std::memory_order_acquire))
-        tls->target_qp = id;
+      tls->target_qp = id;
+      tls->migrate_pending.store(false, std::memory_order_release);
       tid_to_qp[tls->tid] = id;
     }
   }
@@ -594,6 +652,8 @@ void ConnHandle::request_credits(QpEndpoint* ep) {
 void ConnHandle::maybe_renew_credits(QpEndpoint* ep) {
   // Paper §5.1: after consuming half of C, request C more via Write-with-imm.
   // Piggybacked response credits are additional steady-state replenishment.
+  // Skip renews on inactive QPs — grant will be 0 and RQ spam worsens livelock.
+  if (!ep->credit.active.load(std::memory_order_acquire)) return;
   const int32_t cur = ep->credit.credits.load(std::memory_order_acquire);
   if (cur > static_cast<int32_t>(cfg.init_credits / 2))
     return;
@@ -613,6 +673,17 @@ void ConnHandle::maybe_renew_credits(QpEndpoint* ep) {
   request_credits(ep);
 }
 
+void ConnHandle::client_make_progress() {
+  if (is_server) return;
+  // try-lock only: blocking poll_responses from many wait_rpc threads
+  // stampeded resp_mu and starved the dedicated resp_disp (23×32).
+  // Do NOT poll_send_cq here — posting threads wait on signaled WCs;
+  // stealing CQEs caused selective-write timeouts and multi-µs latency.
+  poll_responses_try();
+  for (auto& ep : qps)
+    maybe_renew_credits(ep.get());
+}
+
 // Caller must hold send_lk (alloc + pad WRITE + Head READ share send CQ).
 uint32_t ConnHandle::remote_alloc(QpEndpoint* ep, uint32_t need, bool for_req,
                                   std::unique_lock<std::mutex>& send_lk,
@@ -622,10 +693,7 @@ uint32_t ConnHandle::remote_alloc(QpEndpoint* ep, uint32_t need, bool for_req,
   MrInfo& remote = for_req ? ep->remote_req : ep->remote_resp;
 
   auto free_bytes = [&](uint32_t tail) -> uint32_t {
-    uint32_t h = ep->remote_head;
-    if (h == tail) return sz - 1;
-    if (h > tail) return h - tail - 1;
-    return sz - tail + h - 1;
+    return ring_free_bytes(ep->remote_head, tail, sz);
   };
 
   auto write_wrap_pad = [&](uint32_t t) {
@@ -667,7 +735,8 @@ uint32_t ConnHandle::remote_alloc(QpEndpoint* ep, uint32_t need, bool for_req,
   uint32_t off = try_once(true);
   if (off != UINT32_MAX) return off;
 
-  // §4.1 fallback: RDMA Read remote Head, then retry
+  // §4.1 fallback: RDMA Read peer Head (authoritative). Required for o=1
+  // where waiters stop posting, so request piggybacks go stale.
   refresh_remote_head(ep);
   off = try_once(true);
   if (off != UINT32_MAX) return off;
@@ -681,6 +750,7 @@ uint32_t ConnHandle::remote_alloc(QpEndpoint* ep, uint32_t need, bool for_req,
     if (max_spins && spin >= max_spins) return UINT32_MAX;
     if ((spin & 0x3fff) == 0) {
       send_lk.unlock();
+      // Rare: only try-drain resp rings (no send-CQ steal / all-QP renew spam).
       if (!is_server) poll_responses_try();
       std::this_thread::sleep_for(std::chrono::microseconds(50));
       send_lk.lock();
@@ -825,18 +895,40 @@ void ConnHandle::leader_rpc_batch(QpEndpoint* ep, TcqNode* head) {
       }
     }
     maybe_renew_credits(ep);
-    if (!is_server) poll_responses_try();
+    // Rare try-drain only — every-spin try_lock stampeded resp_disp under
+    // 23×48 credit gaps and left responses sitting (server idle, 15/23 done).
+    if (!is_server && (spins & 63) == 0) poll_responses_try();
     ++spins;
 
-    // Inactive QP with no credits: re-submit batch on an active QP.
+    // Inactive QP: escape even if residual credits remain (grant=0 renews
+    // leave stale credits that blocked the old credits<1 escape).
     const bool inactive =
         !ep->credit.active.load(std::memory_order_acquire);
-    if (inactive &&
-        ep->credit.credits.load(std::memory_order_acquire) < 1 &&
-        spins >= 200) {
+    if (inactive && spins >= 32) {
+      // Prefer lowest-index active QP (Eq.1 keeps [0, n_active) alive).
+      QpEndpoint* nep = nullptr;
+      for (auto& q : qps) {
+        if (q.get() != ep &&
+            q->credit.active.load(std::memory_order_acquire)) {
+          nep = q.get();
+          break;
+        }
+      }
+      if (!nep) {
+        // No alternate yet — wait for Eq.1 to reactivate a QP.
+        if ((spins % 2000) == 0)
+          FLOCK_LOG("leader stranded on inactive qp%u", ep->id);
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+        continue;
+      }
       TcqNode* rest = ep->tcq.swing_or_next(batch[n - 1]);
       if (rest)
         rest->promote_leader.store(true, std::memory_order_release);
+      // Re-home the whole batch onto nep as ONE chain. Calling
+      // submit_rpc_node() per node was wrong: the first becomes leader and
+      // coalesces siblings, then the loop re-submits those already-sent
+      // nodes → duplicate seq on the wire → pending-miss + stuck waiters
+      // (t48_o1 under inactive-QP escape).
       for (uint16_t i = 0; i < n; ++i) {
         TcqNode* nd = batch[i];
         nd->next.store(nullptr, std::memory_order_relaxed);
@@ -845,33 +937,34 @@ void ConnHandle::leader_rpc_batch(QpEndpoint* ep, TcqNode* head) {
         nd->slot_ready.store(false, std::memory_order_relaxed);
         nd->done.store(false, std::memory_order_relaxed);
         ThreadLocalCtx* tls = nullptr;
-        {
-          std::lock_guard<std::mutex> g(thr_mu);
-          if (nd->thread_id < kMaxThreads) tls = threads[nd->thread_id];
-        }
-        QpEndpoint* nep = ep;
+        if (nd->thread_id < kMaxThreads)
+          tls = threads[nd->thread_id].load(std::memory_order_acquire);
         if (tls) {
-          for (auto& q : qps) {
-            if (q.get() != ep &&
-                q->credit.active.load(std::memory_order_acquire)) {
-              nep = q.get();
-              tls->assigned_qp = nep->id;
-              tls->target_qp = nep->id;
-              tls->migrate_pending.store(false, std::memory_order_release);
-              tid_to_qp[tls->tid] = nep->id;
-              break;
-            }
-          }
+          tls->assigned_qp = nep->id;
+          tls->target_qp = nep->id;
+          tls->migrate_pending.store(false, std::memory_order_release);
+          tid_to_qp[tls->tid] = nep->id;
         }
-        submit_rpc_node(this, nep, *nd);
       }
+      const bool lead = nep->tcq.enqueue(batch[0]);
+      FLOCK_CHECK(lead, "inactive escape expected leader");
+      for (uint16_t i = 1; i < n; ++i) {
+        const bool became_leader = nep->tcq.enqueue(batch[i]);
+        FLOCK_CHECK(!became_leader, "inactive escape mid-batch leader");
+      }
+      run_as_leader(nep, batch[0]);
       return;
     }
 
     if ((spins % 2000) == 0)
       FLOCK_LOG("leader credit wait qp%u credits=%d batch=%u active=%d",
                 ep->id, ep->credit.credits.load(), n, (int)!inactive);
-    std::this_thread::sleep_for(std::chrono::microseconds(50));
+    // Park like followers once the gap persists — credit livelock + busy
+    // leaders starve resp_disp, which is what refills credits via piggy/ACK.
+    if (spins < 64)
+      cpu_relax();
+    else
+      follower_park(spins);
   }
 }
 
@@ -926,6 +1019,22 @@ static ThreadLocalCtx::Slot* alloc_slot(ThreadLocalCtx* tls) {
   }
 }
 
+// Park TCQ followers hard. Under t48@11 (~5 threads/QP) even mild spinning
+// across 23 processes starves the dedicated resp_disp; o=1 then fills the
+// server resp ring (head stuck at 0) and livelocks.
+static void follower_park(uint64_t spins) {
+  if (spins < 32) {
+    cpu_relax();
+    return;
+  }
+  if (spins < 128) {
+    std::this_thread::yield();
+    return;
+  }
+  std::this_thread::sleep_for(
+      std::chrono::microseconds(spins < 512 ? 20 : 100));
+}
+
 static void submit_rpc_node(ConnHandle* self, QpEndpoint* ep, TcqNode& node) {
   // §8.3.1 FaRM-like: exclusive spinlock around a single-RPC post (no TCQ).
   if (self->cfg.use_spinlock) {
@@ -960,26 +1069,22 @@ static void submit_rpc_node(ConnHandle* self, QpEndpoint* ep, TcqNode& node) {
       if (node.payload && node.payload_len && node.slot_ptr)
         std::memcpy(node.slot_ptr, node.payload, node.payload_len);
       node.copy_done.store(true, std::memory_order_release);
+      spins = 0;
       while (!node.done.load(std::memory_order_acquire)) {
         if (node.promote_leader.load(std::memory_order_acquire)) {
           node.promote_leader.store(false);
           self->run_as_leader(ep, &node);
           break;
         }
-        if ((++spins & 31) == 0) self->poll_responses_try();
-        if ((spins & 255) == 0)
-          std::this_thread::sleep_for(std::chrono::microseconds(50));
-        else
-          std::this_thread::yield();
+        // Rare help only — followers must not contend with resp_disp.
+        if ((++spins & 8191) == 0) self->poll_responses_try();
+        follower_park(spins);
       }
       break;
     }
     if (node.done.load(std::memory_order_acquire)) break;
-    if ((++spins & 31) == 0) self->poll_responses_try();
-    if ((spins & 255) == 0)
-      std::this_thread::sleep_for(std::chrono::microseconds(50));
-    else
-      std::this_thread::yield();
+    if ((++spins & 8191) == 0) self->poll_responses_try();
+    follower_park(spins);
   }
 }
 
@@ -1000,7 +1105,7 @@ int ConnHandle::send_rpc_async(uint16_t rpc_id, const void* data, uint32_t len,
   auto pend = std::make_unique<ThreadLocalCtx::Pending>();
   pend->buf = slot->resp_buf;
   pend->cap = kMaxPayload;
-  pend->ready = false;
+  pend->ready.store(false, std::memory_order_relaxed);
   pend->len = 0;
   pend->slot = slot;
   {
@@ -1039,21 +1144,28 @@ int ConnHandle::wait_rpc(uint32_t seq, void* resp_buf, uint32_t resp_cap,
     pend_ptr = it->second.get();
     slot = pend_ptr->slot;
   }
-  // Paper §4.3: sleep until the response dispatcher notifies this thread.
-  // Do NOT help-poll every wakeup — at 23×32 waiters that recreates the
-  // resp_mu stampede. Only rare backup polls if the dispatcher is starved.
+  // o=1 under 23×48: never blocking-drain from waiters (stampedes resp_mu and
+  // starves resp_disp — that hung even t32). Try-lock help + park on CV so the
+  // dedicated dispatcher / client_bg can finish the ring; atomic ready covers
+  // notify races.
   {
-    std::unique_lock<std::mutex> lk(pend_ptr->mu);
-    uint32_t waits = 0;
-    while (!pend_ptr->ready) {
-      pend_ptr->cv.wait_for(lk, std::chrono::microseconds(500));
-      if (pend_ptr->ready) break;
-      if ((++waits & 31) == 0) {
-        lk.unlock();
-        poll_responses_try();
-        lk.lock();
+    uint64_t spins = 0;
+    while (!pend_ptr->ready.load(std::memory_order_acquire)) {
+      int got = poll_responses_try();
+      if (pend_ptr->ready.load(std::memory_order_acquire)) break;
+      if (got > 0) {
+        cpu_relax();
+        continue; // progress for peers — keep helping briefly
       }
+      if ((++spins & 63) == 0) {
+        for (auto& ep : qps) maybe_renew_credits(ep.get());
+      }
+      std::unique_lock<std::mutex> lk(pend_ptr->mu);
+      if (pend_ptr->ready.load(std::memory_order_acquire)) break;
+      // Park hard: spinning waiters were the resp_disp starvation source.
+      pend_ptr->cv.wait_for(lk, std::chrono::microseconds(200));
     }
+    std::lock_guard<std::mutex> lk(pend_ptr->mu);
     if (resp_buf && pend_ptr->len) {
       uint32_t n = std::min(pend_ptr->len, resp_cap);
       std::memcpy(resp_buf, pend_ptr->buf, n);
@@ -1128,6 +1240,42 @@ int ConnHandle::poll_responses() {
   return delivered;
 }
 
+bool ConnHandle::post_credit_ack(QpEndpoint* ep, uint32_t grant) {
+  uint32_t total =
+      static_cast<uint32_t>(sizeof(MsgHeader) + sizeof(uint64_t));
+  std::unique_lock<std::mutex> send_lk(ep->send_mu);
+  uint32_t off =
+      remote_alloc(ep, total, false, send_lk, /*max_spins=*/100'000);
+  if (off == UINT32_MAX) return false;
+  char* base = ep->local_resp.data() + off;
+  auto* hdr = reinterpret_cast<MsgHeader*>(base);
+  hdr->total_len = total;
+  hdr->num_msgs = 0;
+  hdr->flags = kFlagCreditAck;
+  if (!ep->credit.active.load(std::memory_order_acquire))
+    hdr->flags |= kFlagInactiveQP;
+  hdr->canary = make_canary();
+  hdr->head_piggy = ep->local_req.head();
+  hdr->credits = grant;
+  hdr->reserved = 0;
+  *reinterpret_cast<uint64_t*>(base + total - 8) = hdr->canary;
+  if (!post_write(ep->qp, reinterpret_cast<uint64_t>(base),
+                  ep->local_resp.lkey(), ep->remote_resp.addr + off,
+                  ep->remote_resp.rkey, total, true, kWrIdCredMask | 1)) {
+    FLOCK_LOG("credit ack post failed qp%u", ep->id);
+    return false;
+  }
+  ep->remote_tail = (off + total) % cfg.ring_bytes;
+  ibv_wc wc{};
+  while (poll_cq(ep->send_cq, 1, &wc) == 0) cpu_relax();
+  ep->unsignaled.store(0, std::memory_order_relaxed);
+  if (wc.status != IBV_WC_SUCCESS) {
+    FLOCK_LOG("credit ack wc %d qp%u (soft)", wc.status, ep->id);
+    return false;
+  }
+  return true;
+}
+
 bool ConnHandle::send_coalesced_resp(QpEndpoint* ep,
                                      const std::vector<RpcRequest>& reqs,
                                      const std::vector<RpcResponse>& resps,
@@ -1139,10 +1287,12 @@ bool ConnHandle::send_coalesced_resp(QpEndpoint* ep,
   const uint32_t sz = cfg.ring_bytes;
 
   std::unique_lock<std::mutex> send_lk(ep->send_mu);
-  // Wait until the client frees response-ring space. Always-signaled posts
-  // below ensure the peer can observe canaries; followers + resp_disp drain.
-  uint32_t off = remote_alloc(ep, total, false, send_lk);
-  FLOCK_CHECK(off != UINT32_MAX, "remote response ring full");
+  // Bounded: unbounded wait here wedged a whole dispatcher shard under
+  // t48_o1 (resp ring full, head=0) so sibling QPs stopped being polled.
+  // Return false and let the dispatcher retry after the client drains.
+  uint32_t off =
+      remote_alloc(ep, total, false, send_lk, /*max_spins=*/250'000);
+  if (off == UINT32_MAX) return false;
 
   char* base = ep->local_resp.data() + off;
   auto* hdr = reinterpret_cast<MsgHeader*>(base);
@@ -1173,10 +1323,15 @@ bool ConnHandle::send_coalesced_resp(QpEndpoint* ep,
   // Always signal+wait on responses. Unsignaled resp WRs advanced remote_tail
   // before the client could observe a valid trailing canary; under o=1 the
   // server then saw head=0 / ring-full and deadlocked.
+  //
+  // Once the WRITE is posted, never return false: poll_requests_one would leave
+  // the req header un-consumed and resend the same seq. The client already
+  // completed that RPC (pending erased) → "drop resp pending miss", and the
+  // stuck req head blocks every later request on this QP (t48_o1 7/23).
+  const uint64_t wr_id = kWrIdRpcMask | 0xB0 | ep->id;
   if (!post_write(ep->qp, reinterpret_cast<uint64_t>(base),
                   ep->local_resp.lkey(), ep->remote_resp.addr + off,
-                  ep->remote_resp.rkey, total, /*signal=*/true,
-                  kWrIdRpcMask | 0xB0 | ep->id)) {
+                  ep->remote_resp.rkey, total, /*signal=*/true, wr_id)) {
     FLOCK_LOG("resp write post failed qp%u", ep->id);
     return false;
   }
@@ -1184,11 +1339,12 @@ bool ConnHandle::send_coalesced_resp(QpEndpoint* ep,
   ibv_wc wc{};
   while (poll_cq(ep->send_cq, 1, &wc) == 0) cpu_relax();
   ep->unsignaled.store(0, std::memory_order_relaxed);
-  if (wc.status != IBV_WC_SUCCESS) {
-    // Peer closing / RETRY_EXC — do not abort the multi-client server.
-    FLOCK_LOG("resp wc %d qp%u (soft)", wc.status, ep->id);
-    return false;
-  }
+  if (wc.status != IBV_WC_SUCCESS)
+    FLOCK_LOG("resp wc %d qp%u (soft, no-retry)", wc.status, ep->id);
+  // Always succeed after post: returning false resends the same seq, the
+  // client drops it as pending-miss, and the un-consumed req head livelocks
+  // the QP (t48_o1 stragglers).
+  (void)wr_id;
   return true;
 }
 
@@ -1200,7 +1356,8 @@ int ConnHandle::poll_requests_one(QpEndpoint* ep) {
   // without consume — that re-parsed the same RPC up to max_coalesce times.
   MsgHeader* hdr = ep->local_req.try_poll();
   if (!hdr) return 0;
-  ep->remote_head = hdr->head_piggy;
+  // Never regress remote_head with a stale piggy from a stuck/old request.
+  adopt_remote_head(ep, hdr->head_piggy, cfg.ring_bytes);
 
   if (hdr->num_msgs == 0 || hdr->num_msgs > cfg.max_coalesce ||
       hdr->total_len < sizeof(MsgHeader) + sizeof(uint64_t) ||
@@ -1273,11 +1430,29 @@ int ConnHandle::poll_requests_one(QpEndpoint* ep) {
     }
   }
 
-  // Free request-ring space before waiting on the response ring so the client
-  // can keep depositing requests (head piggy / RDMA Read stay meaningful).
+  last_req_ns.store(
+      static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now().time_since_epoch())
+              .count()),
+      std::memory_order_relaxed);
+
+  // Send BEFORE consume. If the resp ring is full, leave the request in place
+  // and retry on the next poll — consuming first then blocking forever was the
+  // t48_o1 shard livelock (for_req=0 remote_alloc, head stuck at 0).
+  if (!send_coalesced_resp(ep, reqs, resps,
+                           static_cast<uint32_t>(reqs.size()))) {
+    if (cfg.num_rpc_workers == 0) {
+      for (auto& r : resps) delete[] static_cast<char*>(r.data);
+    }
+    // Resp ring full: back off so credit bg / peer can run; leave hdr for retry.
+    std::this_thread::sleep_for(std::chrono::microseconds(20));
+    return 0;
+  }
   ep->local_req.consume(hdr);
 
-  send_coalesced_resp(ep, reqs, resps, static_cast<uint32_t>(reqs.size()));
+  if (qp_sched)
+    qp_sched->note_activity(sender_id, static_cast<uint32_t>(reqs.size()));
 
   if (cfg.num_rpc_workers == 0) {
     for (auto& r : resps) delete[] static_cast<char*>(r.data);
@@ -1297,12 +1472,6 @@ int ConnHandle::poll_credits() {
   // slow ACK WRITE. Interleaving remote_alloc/ACK with polling let farm4/high
   // fan-in empty the RQ and trip IBV_WC_RNR_RETRY_EXC_ERR on the client.
   int n = 0;
-  struct PendingGrant {
-    QpEndpoint* ep;
-    uint32_t grant;
-  };
-  std::vector<PendingGrant> pending;
-  pending.reserve(64);
 
   for (auto& ep : qps) {
     for (;;) {
@@ -1324,67 +1493,35 @@ int ConnHandle::poll_credits() {
             *reinterpret_cast<CreditRequest*>(ep->credit_scratch);
         uint32_t grant = 0;
         if (qp_sched) {
+          uint32_t active = 1;
           grant = qp_sched->on_credit_renew(sender_id, req.qp_local_id,
                                             req.coalescing_median,
-                                            req.credits_wanted);
-          uint32_t active = qp_sched->active_qps(sender_id);
+                                            req.credits_wanted, &active);
           for (size_t qi = 0; qi < qps.size(); ++qi)
             qps[qi]->credit.active.store(qi < active,
                                          std::memory_order_release);
         } else {
           grant = req.credits_wanted;
         }
-        pending.push_back({ep.get(), grant});
+        deferred_acks_.push_back({ep.get(), grant});
         ++n;
       }
     }
   }
 
-  // Phase 2: ACK renews (grant may be 0 so client clears credit_renew_inflight).
-  // Bounded alloc: unbounded wait here wedged the credit poller, RQ filled, and
-  // client renews hit RNR (fig11 L1024). On defer, client retries renew when
-  // credits ≤ C/4 (maybe_renew_credits); piggyback grants also replenish.
-  for (auto& pg : pending) {
-    auto* ep = pg.ep;
-    uint32_t total =
-        static_cast<uint32_t>(sizeof(MsgHeader) + sizeof(uint64_t));
-    std::unique_lock<std::mutex> send_lk(ep->send_mu);
-    uint32_t off =
-        remote_alloc(ep, total, false, send_lk, /*max_spins=*/200'000);
-    if (off == UINT32_MAX) {
-      FLOCK_LOG("credit ack deferred qp%u grant=%u (resp ring full)", ep->id,
-                pg.grant);
-      continue;
-    }
-    char* base = ep->local_resp.data() + off;
-    auto* hdr = reinterpret_cast<MsgHeader*>(base);
-    hdr->total_len = total;
-    hdr->num_msgs = 0;
-    hdr->flags = kFlagCreditAck;
-    if (!ep->credit.active.load(std::memory_order_acquire))
-      hdr->flags |= kFlagInactiveQP;
-    hdr->canary = make_canary();
-    hdr->head_piggy = ep->local_req.head();
-    hdr->credits = pg.grant;
-    hdr->reserved = 0;
-    *reinterpret_cast<uint64_t*>(base + total - 8) = hdr->canary;
-    if (!post_write(ep->qp, reinterpret_cast<uint64_t>(base),
-                    ep->local_resp.lkey(), ep->remote_resp.addr + off,
-                    ep->remote_resp.rkey, total, true, kWrIdCredMask | 1)) {
-      FLOCK_LOG("credit ack post failed qp%u", ep->id);
-      continue;
-    }
-    ep->remote_tail = (off + total) % cfg.ring_bytes;
-    ibv_wc wc{};
-    while (poll_cq(ep->send_cq, 1, &wc) == 0) cpu_relax();
-    ep->unsignaled.store(0, std::memory_order_relaxed);
-    // Soft-fail: RETRY_EXC (12) when a peer is closing must not kill the
-    // whole multi-client server (fig11 stragglers after 16/23 done).
-    if (wc.status != IBV_WC_SUCCESS) {
-      FLOCK_LOG("credit ack wc %d qp%u (soft)", wc.status, ep->id);
-      continue;
+  // Phase 2: ACK renews (incl. previously deferred). Persist on resp-ring full
+  // so grants are not dropped — client_make_progress eventually frees space.
+  std::vector<DeferredAck> still;
+  still.reserve(deferred_acks_.size());
+  for (auto& pg : deferred_acks_) {
+    if (!pg.ep) continue;
+    if (!post_credit_ack(pg.ep, pg.grant)) {
+      FLOCK_LOG("credit ack deferred qp%u grant=%u (resp ring full)",
+                pg.ep->id, pg.grant);
+      still.push_back(pg);
     }
   }
+  deferred_acks_.swap(still);
   return n;
 }
 
@@ -1392,6 +1529,42 @@ void ConnHandle::server_bg_loop() {
   using clock = std::chrono::steady_clock;
   auto last = clock::now();
   while (run_bg.load(std::memory_order_acquire)) {
+    // Fast clients fl_close while stragglers still run. Stopping their
+    // dispatcher shards frees cores for the rest — but a lone MSG_PEEK FIN
+    // while RPCs are still flowing (fig11 L1024) killed live senders and
+    // left 21/23 done. Require sustained FIN + no recent request activity.
+    if (conn_fd >= 0) {
+      char peek = 0;
+      ssize_t r = ::recv(conn_fd, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
+      if (r == 0) {
+        const uint32_t hints = fin_hints.fetch_add(1, std::memory_order_relaxed) + 1;
+        const uint64_t now_ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                clock::now().time_since_epoch())
+                .count());
+        const uint64_t last_ns = last_req_ns.load(std::memory_order_relaxed);
+        const bool idle = (last_ns == 0) || (now_ns - last_ns > 100'000'000ull);
+        if (hints >= 5 && idle) {
+          FLOCK_LOG("peer closed sender_id=%u — stop workers (hints=%u idle)",
+                    sender_id, hints);
+          if (qp_sched) qp_sched->unregister_sender(sender_id);
+          run_bg.store(false, std::memory_order_release);
+          break;
+        }
+        if (hints == 1 || (hints % 32) == 0) {
+          FLOCK_LOG("peer FIN hint sender_id=%u n=%u idle=%d age_ms=%llu",
+                    sender_id, hints, (int)idle,
+                    last_ns ? (unsigned long long)((now_ns - last_ns) / 1'000'000ull)
+                            : 0ull);
+        }
+        // Free AQP early once FIN looks real, but keep pollers until idle.
+        if (hints >= 2 && qp_sched) qp_sched->unregister_sender(sender_id);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        continue;
+      } else {
+        fin_hints.store(0, std::memory_order_relaxed);
+      }
+    }
     poll_credits();
     // Do not poll send_cq here — request dispatcher waits on signaled WCs.
     auto now = clock::now();
@@ -1411,7 +1584,20 @@ void ConnHandle::server_bg_loop() {
 void ConnHandle::client_bg_loop() {
   using clock = std::chrono::steady_clock;
   auto last = clock::now();
+  uint32_t idle = 0;
   while (run_bg.load(std::memory_order_acquire)) {
+    // Low-rate blocking drain backup (one thread / conn). Do not busy-compete
+    // with resp_disp; only park briefly when the ring was empty.
+    if (poll_responses() == 0) {
+      if ((++idle & 31) == 0) {
+        for (auto& ep : qps) maybe_renew_credits(ep.get());
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+      } else {
+        cpu_relax();
+      }
+    } else {
+      idle = 0;
+    }
     auto now = clock::now();
     if (cfg.enable_sched &&
         std::chrono::duration_cast<std::chrono::microseconds>(now - last)
@@ -1419,42 +1605,52 @@ void ConnHandle::client_bg_loop() {
       // §5.2 Algorithm 1 when request sizes are skewed.
       std::vector<ThreadStat> stats;
       stats.reserve(16);
-      uint32_t n_active = 0;
+      std::vector<uint32_t> active_ids;
+      active_ids.reserve(qps.size());
       for (auto& ep : qps) {
-        if (ep->credit.active.load(std::memory_order_acquire)) ++n_active;
+        if (ep->credit.active.load(std::memory_order_acquire))
+          active_ids.push_back(ep->id);
       }
-      if (n_active == 0) n_active = 1;
+      if (active_ids.empty()) active_ids.push_back(0);
       {
-        std::lock_guard<std::mutex> g(thr_mu);
         uint64_t min_med = UINT64_MAX, max_med = 0;
         for (uint16_t t = 0; t < kMaxThreads; ++t) {
-          if (!threads[t] || threads[t]->n_reqs == 0) continue;
+          auto* tls = threads[t].load(std::memory_order_acquire);
+          if (!tls || tls->n_reqs == 0) continue;
           ThreadStat s;
           s.tid = t;
-          s.median_req_size = threads[t]->compute_median();
-          s.n_reqs = threads[t]->n_reqs;
-          s.total_bytes = threads[t]->total_bytes;
+          s.median_req_size = tls->compute_median();
+          s.n_reqs = tls->n_reqs;
+          s.total_bytes = tls->total_bytes;
           min_med = std::min(min_med, s.median_req_size);
           max_med = std::max(max_med, s.median_req_size);
           stats.push_back(s);
         }
         const bool skewed = !stats.empty() && max_med >= min_med * 2 + 128;
         if (skewed) {
-          auto tq = map_threads_to_qps(stats, n_active);
+          auto tq = map_threads_to_qps(stats, active_ids);
           for (auto& s : stats) {
-            auto* tls = threads[s.tid];
+            auto* tls = threads[s.tid].load(std::memory_order_acquire);
             if (!tls) continue;
             uint32_t tgt = tq[s.tid];
-            if (tgt >= qps.size())
-              tgt = s.tid % static_cast<uint32_t>(qps.size());
-            if (tgt != tls->assigned_qp) {
+            if (tgt >= qps.size()) tgt = active_ids.front();
+            // Sticky: only retarget when the mapped QP actually changes.
+            if (tgt != tls->assigned_qp && tgt != tls->target_qp) {
               tls->target_qp = tgt;
               tls->migrate_pending.store(true, std::memory_order_release);
             }
           }
+        } else {
+          // Uniform (fig6): clear stale migrate so pick_qp stays sticky.
+          for (auto& s : stats) {
+            auto* tls = threads[s.tid].load(std::memory_order_acquire);
+            if (!tls) continue;
+            tls->target_qp = tls->assigned_qp;
+            tls->migrate_pending.store(false, std::memory_order_release);
+          }
         }
         for (auto& s : stats) {
-          auto* tls = threads[s.tid];
+          auto* tls = threads[s.tid].load(std::memory_order_acquire);
           if (!tls) continue;
           tls->n_reqs = 0;
           tls->total_bytes = 0;

@@ -56,9 +56,12 @@ start_server() {
   # Free TCP port if a zombie listener remains
   ssh_srv "fuser -k '${FLOCK_PORT}/tcp' >/dev/null 2>&1 || true" || true
   sleep 0.3
-  ssh_srv "rm -f '$FLOCK_RESULT/server.log'; nohup '$FLOCK_BUILD/flock_echo_server' \
+  local ready="${FLOCK_READY_FILE:-$FLOCK_RESULT/server.ready}"
+  export FLOCK_READY_FILE="$ready"
+  ssh_srv "rm -f '$FLOCK_RESULT/server.log' '$ready'; nohup '$FLOCK_BUILD/flock_echo_server' \
     --dev '$FLOCK_SRV_DEV' --port '$FLOCK_PORT' \
     --clients '$clients' --qps '$qps' --workers '$workers' $resp_extra \
+    --ready-file '$ready' \
     >'$FLOCK_RESULT/server.log' 2>&1 & echo \$!" >"$FLOCK_RESULT/server.pid"
   # Wait until listening (or fail fast)
   for _ in 1 2 3 4 5 6 7 8 9 10; do
@@ -86,7 +89,9 @@ run_bench() {
   # expiry. Do NOT wrap with setsid: that was swallowing stdout via ssh so
   # successful runs looked like FAIL (empty capture). Trailing pkill cleans any
   # forked paper_bench children that leave the group.
+  local ready="${FLOCK_READY_FILE:-$FLOCK_RESULT/server.ready}"
   ssh_cli "ulimit -n 65536; \
+    export FLOCK_READY_FILE='$ready'; \
     timeout -k 10 $to '$FLOCK_BUILD/flock_paper_bench' \
       --host '$FLOCK_SRV_IP' --dev '$FLOCK_CLI_DEV' --port '$FLOCK_PORT' \
       --qps '$FLOCK_QPS_PER_CONN' --max-aqp '$FLOCK_MAX_AQP' \

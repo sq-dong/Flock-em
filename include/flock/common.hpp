@@ -27,7 +27,7 @@ constexpr uint32_t kMaxThreads            = 128;
 constexpr uint32_t kMaxHandlers           = 256;
 constexpr uint32_t kMaxQPsPerConn         = 64;
 constexpr uint32_t kQPDepth               = 512;
-constexpr uint32_t kSchedIntervalUs       = 10000;
+constexpr uint32_t kSchedIntervalUs       = 50000; // 50ms Alg.1 / Eq.1 tick
 constexpr uint32_t kInlineThresh          = 64;
 constexpr uint32_t kMaxClients            = 64;   // single-machine fan-in sim
 constexpr uint32_t kSizeHistBins          = 32;
@@ -52,6 +52,7 @@ constexpr uint64_t kWrIdHeadMask = 0x400000000ULL; // RDMA read of remote Head
 #define FLOCK_LOG(fmt, ...)                                                    \
   do {                                                                         \
     std::fprintf(stderr, "[Flock] " fmt "\n", ##__VA_ARGS__);                  \
+    std::fflush(stderr);                                                       \
   } while (0)
 
 inline uint64_t rdtsc() {
