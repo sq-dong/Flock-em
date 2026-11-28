@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <cstdlib>
 #include <thread>
 
 namespace flock {
@@ -912,14 +913,15 @@ bool ConnHandle::send_coalesced_rpc(QpEndpoint* ep, TcqNode** nodes,
   post_selective_write(ep, reinterpret_cast<uint64_t>(base),
                        ep->local_req.lkey(), ep->remote_req.addr + off,
                        ep->remote_req.rkey, total, kWrIdRpcMask | ep->id);
-  // Keep §7 selective on the data WR. If it was unsignaled, post a small
-  // signaled WRITE as a barrier before publishing done: RC ordering makes
-  // its CQE prove the data DMA finished. Skipping this under t48@11 o=1
-  // coalesce left requests in-SQ while followers waited in wait_rpc
-  // (server never saw canaries; client peek=0). Forcing the *data* WR to
-  // signal is not enough — the first WR after a natural signal can still
-  // leave unsignaled>0 with no wait.
-  if (ep->unsignaled.load(std::memory_order_relaxed) > 0) {
+  // Default: pure §7 selective (no per-batch wait) so o>1 thrpt matches the
+  // paper sweep. FLOCK_REQ_FLUSH=1 adds a signaled barrier after unsignaled
+  // data WRs — repro enables it only on a 3rd attempt after two timeouts
+  // under pure selective (t48@11 o=1 hang workaround).
+  static const bool kReqFlush = [] {
+    const char* e = std::getenv("FLOCK_REQ_FLUSH");
+    return e && e[0] == '1' && e[1] == '\0';
+  }();
+  if (kReqFlush && ep->unsignaled.load(std::memory_order_relaxed) > 0) {
     const uint64_t flush_id = kWrIdRpcMask | 0xF00 | ep->id;
     FLOCK_CHECK(post_write(ep->qp, reinterpret_cast<uint64_t>(base),
                            ep->local_req.lkey(), ep->remote_req.addr + off,

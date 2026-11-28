@@ -90,8 +90,16 @@ run_bench() {
   # successful runs looked like FAIL (empty capture). Trailing pkill cleans any
   # forked paper_bench children that leave the group.
   local ready="${FLOCK_READY_FILE:-$FLOCK_RESULT/server.ready}"
+  # FLOCK_REQ_FLUSH: optional client-side selective-write barrier (see endpoint.cc).
+  local flush_export=""
+  if [[ "${FLOCK_REQ_FLUSH:-0}" == "1" ]]; then
+    flush_export="export FLOCK_REQ_FLUSH=1;"
+  else
+    flush_export="unset FLOCK_REQ_FLUSH;"
+  fi
   ssh_cli "ulimit -n 65536; \
     export FLOCK_READY_FILE='$ready'; \
+    $flush_export \
     timeout -k 10 $to '$FLOCK_BUILD/flock_paper_bench' \
       --host '$FLOCK_SRV_IP' --dev '$FLOCK_CLI_DEV' --port '$FLOCK_PORT' \
       --qps '$FLOCK_QPS_PER_CONN' --max-aqp '$FLOCK_MAX_AQP' \

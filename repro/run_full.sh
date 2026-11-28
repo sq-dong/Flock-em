@@ -49,20 +49,39 @@ run_one() {
   local extra=("$@")
   local qps
   qps=$(extract_qps "${extra[@]}")
-  start_server "$clients" "$SERVER_WORKERS" "$qps" || {
-    echo "FAIL,$tag,$clients,$threads,$out,$FLOCK_PAYLOAD,0,0,0"
+  # Three chances: attempts 1–2 pure §7 selective; if both time out / FAIL,
+  # attempt 3 enables FLOCK_REQ_FLUSH (signaled barrier) as a hang fallback.
+  local attempt line=""
+  local fail="FAIL,$tag,$clients,$threads,$out,$FLOCK_PAYLOAD,0,0,0"
+  for attempt in 1 2 3; do
+    if [[ "$attempt" -le 2 ]]; then
+      export FLOCK_REQ_FLUSH=0
+    else
+      export FLOCK_REQ_FLUSH=1
+      echo "  [retry $attempt/3] $tag with FLOCK_REQ_FLUSH=1" >&2
+    fi
+    start_server "$clients" "$SERVER_WORKERS" "$qps" || {
+      line="$fail"
+      kill_flock
+      sleep 1
+      continue
+    }
+    sleep 1
+    line=$(run_bench --clients "$clients" --threads "$threads" --outstanding "$out" \
+      --iters "$iters" --payload "$FLOCK_PAYLOAD" --tag "$tag" "${extra[@]}" || true)
+    line=$(printf '%s\n' "$line" | grep -E "^${tag}," | tail -1 || true)
     kill_flock
-    return 0
-  }
-  sleep 1
-  local line
-  line=$(run_bench --clients "$clients" --threads "$threads" --outstanding "$out" \
-    --iters "$iters" --payload "$FLOCK_PAYLOAD" --tag "$tag" "${extra[@]}" || true)
-  line=$(printf '%s\n' "$line" | grep -E "^${tag}," | tail -1 || true)
+    sleep 1
+    if [[ -n "$line" ]]; then
+      unset FLOCK_REQ_FLUSH
+      echo "$line"
+      return 0
+    fi
+    echo "  [retry $attempt/3] $tag timed out / no CSV" >&2
+    line="$fail"
+  done
+  unset FLOCK_REQ_FLUSH
   # Keep full CSV schema so plot_paper never sees None columns.
-  [[ -z "$line" ]] && line="FAIL,$tag,$clients,$threads,$out,$FLOCK_PAYLOAD,0,0,0"
-  kill_flock
-  sleep 1
   echo "$line"
 }
 

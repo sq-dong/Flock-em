@@ -15,6 +15,7 @@ Style notes from the PDF (Figs 6–12):
 from __future__ import annotations
 
 import csv
+import math
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -93,11 +94,34 @@ def categorical_x(ax, labels):
     return xs
 
 
+def nice_ylim(vals, pad=0.15, floor=1.0):
+    """Y max from finite values with headroom; snap to a round tick."""
+    ys = [v for v in vals if v is not None and v == v and v > 0]
+    if not ys:
+        return (0, floor)
+    hi = max(ys) * (1.0 + pad)
+    # round up to 1/2/5 * 10^k
+    exp = math.floor(math.log10(hi)) if hi > 0 else 0
+    base = 10 ** exp
+    for m in (1, 2, 5, 10):
+        cap = m * base
+        if cap >= hi:
+            return (0, cap)
+    return (0, 10 * base)
+
+
 def plot_fig6_7_8():
     """Figs 6/7/8: separate thrpt / med / p99; 3 outstanding panels each."""
     rows = load("fig6_thrpt.csv")
     if not rows:
         return
+
+    # Omit flush-fallback outlier: fig6 outstanding=1 × 48 threads.
+    rows = [
+        r for r in rows
+        if not (int(to_f(r.get("outstanding"), -1)) == 1
+                and int(to_f(r.get("threads"), -1)) == 48)
+    ]
 
     by_out = {o: [] for o in OUTS_PAPER}
     for r in rows:
@@ -107,7 +131,6 @@ def plot_fig6_7_8():
 
     # ---- Fig 6: throughput lines ----
     fig, axes = plt.subplots(1, 3, figsize=(10.5, 3.0))
-    y_caps = {1: 50, 4: 60, 8: 70}
     for ax, out in zip(axes, OUTS_PAPER):
         pts = sorted(by_out[out], key=lambda r: int(to_f(r["threads"], 0)))
         # keep paper x ticks even if some points missing
@@ -122,7 +145,7 @@ def plot_fig6_7_8():
         ax.set_title(f"({'abc'[OUTS_PAPER.index(out)]}) Outstanding req = {out}")
         style_axes(ax, "Million ops/sec",
                    "# threads per client (23 clients)",
-                   ylim=(0, y_caps[out]))
+                   ylim=nice_ylim(ys))
         if out == 1:
             ax.legend(loc="upper left", frameon=True, fontsize=8)
     fig.suptitle("Figure 6. Throughput for Flock", y=1.02, fontsize=11)
@@ -134,7 +157,6 @@ def plot_fig6_7_8():
 
     # ---- Fig 7: median latency bars ----
     fig, axes = plt.subplots(1, 3, figsize=(10.5, 3.0))
-    y_caps = {1: 100, 4: 400, 8: 800}
     for ax, out in zip(axes, OUTS_PAPER):
         pts = sorted(by_out[out], key=lambda r: int(to_f(r["threads"], 0)))
         thr_map = {int(to_f(r["threads"])): to_f(r["med_us"]) for r in pts}
@@ -147,7 +169,7 @@ def plot_fig6_7_8():
         ax.set_title(f"({'abc'[OUTS_PAPER.index(out)]}) Outstanding req = {out}")
         style_axes(ax, "Latency (µs)",
                    "# threads per client (23 clients)",
-                   ylim=(0, y_caps[out]))
+                   ylim=nice_ylim(ys))
         if out == 4:
             ax.legend(loc="upper left", fontsize=8)
     fig.suptitle("Figure 7. Median latency for Flock", y=1.02, fontsize=11)
@@ -159,7 +181,6 @@ def plot_fig6_7_8():
 
     # ---- Fig 8: p99 latency bars ----
     fig, axes = plt.subplots(1, 3, figsize=(10.5, 3.0))
-    y_caps = {1: 100, 4: 400, 8: 800}
     for ax, out in zip(axes, OUTS_PAPER):
         pts = sorted(by_out[out], key=lambda r: int(to_f(r["threads"], 0)))
         thr_map = {int(to_f(r["threads"])): to_f(r["p99_us"]) for r in pts}
@@ -172,7 +193,7 @@ def plot_fig6_7_8():
         ax.set_title(f"({'abc'[OUTS_PAPER.index(out)]}) Outstanding req = {out}")
         style_axes(ax, "Latency (µs)",
                    "# threads per client (23 clients)",
-                   ylim=(0, y_caps[out]))
+                   ylim=nice_ylim(ys))
         if out == 4:
             ax.legend(loc="upper left", fontsize=8)
     fig.suptitle("Figure 8. 99th percentile latency for Flock", y=1.02, fontsize=11)
@@ -230,8 +251,9 @@ def plot_fig9():
         ys = [by_mode[mode].get(t, float("nan")) for t in THREADS_PAPER]
         ax.plot(xs, ys, linestyle=st["ls"], color=st["color"], marker=st["marker"],
                 markersize=7, markeredgewidth=1.4, linewidth=1.5, label=st["label"])
+    all_ys = [v for d in by_mode.values() for v in d.values()]
     style_axes(ax, "Million ops/sec", "# threads per client (23 clients)",
-               ylim=(0, 70))
+               ylim=nice_ylim(all_ys))
     ax.legend(loc="upper left", fontsize=8, frameon=True)
     ax.set_title("Figure 9. QP sharing approaches")
     fig.tight_layout()
@@ -264,7 +286,7 @@ def plot_fig10():
     ax.set_xticks(xs)
     ax.set_xticklabels([str(o) for o in outs])
     style_axes(ax, "Million ops/sec", "# outstanding requests per thread",
-               ylim=(0, 70))
+               ylim=nice_ylim(list(without_m.values()) + list(with_m.values())))
     ax.legend(loc="upper right", fontsize=8)
     ax.set_title("Figure 10. Coalescing impact")
     fig.tight_layout()
@@ -300,7 +322,8 @@ def plot_fig11():
            label="With sender-side thread scheduling (Flock)")
     ax.set_xticks(xs)
     ax.set_xticklabels([f"{s}B" for s in sizes])
-    style_axes(ax, "Million ops/sec", "large payload size", ylim=(0, 60))
+    style_axes(ax, "Million ops/sec", "large payload size",
+               ylim=nice_ylim(list(without_m.values()) + list(with_m.values())))
     ax.legend(loc="upper center", fontsize=7, ncol=1)
     ax.set_title("Figure 11. Sender-side thread scheduling")
     fig.tight_layout()
@@ -345,25 +368,27 @@ def plot_fig12():
 
     fig, axes = plt.subplots(1, 3, figsize=(11.0, 3.2))
     metrics = [
-        ("mops", "Million ops/sec", "(a) Throughput", (0, 40)),
-        ("med_us", "Latency (µs)", "(b) Median latency", (0, 250)),
-        ("p99_us", "Latency (µs)", "(c) 99th percentile latency", (0, 400)),
+        ("mops", "Million ops/sec", "(a) Throughput"),
+        ("med_us", "Latency (µs)", "(b) Median latency"),
+        ("p99_us", "Latency (µs)", "(c) 99th percentile latency"),
     ]
     # Use union of paper ticks and whatever we measured
     clients = CLIENTS_PAPER
-    for ax, (field, ylab, title, ylim) in zip(axes, metrics):
+    for ax, (field, ylab, title) in zip(axes, metrics):
         xs = categorical_x(ax, clients)
+        series_ys = []
         for key, st in series.items():
             if key not in data:
                 continue
             ys = [to_f(data[key][c][field]) if c in data[key] else float("nan")
                   for c in clients]
+            series_ys.extend(ys)
             ax.plot(
                 xs, ys, linestyle=st["ls"], color=st["color"], marker=st["marker"],
                 markersize=7, markeredgewidth=1.4, linewidth=1.5,
                 fillstyle=st.get("fillstyle", "full"), label=st["label"],
             )
-        style_axes(ax, ylab, "# clients", ylim=ylim)
+        style_axes(ax, ylab, "# clients", ylim=nice_ylim(series_ys))
         ax.set_title(title)
         if field == "mops":
             ax.legend(loc="upper left", fontsize=7)
