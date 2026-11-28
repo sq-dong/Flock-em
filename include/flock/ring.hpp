@@ -25,11 +25,11 @@ public:
 
   // Control word (published head) for peer RDMA Read (§4.1).
   uint32_t* published_head_ptr() {
-    return const_cast<uint32_t*>(&published_head_);
+    return reinterpret_cast<uint32_t*>(&published_head_);
   }
   uint64_t published_head_addr() const {
     return reinterpret_cast<uint64_t>(
-        const_cast<uint32_t*>(&published_head_));
+        const_cast<std::atomic<uint32_t>*>(&published_head_));
   }
   ibv_mr*   ctrl_mr() const { return ctrl_mr_; }
   uint32_t  ctrl_rkey() const { return ctrl_mr_ ? ctrl_mr_->rkey : 0; }
@@ -40,7 +40,11 @@ public:
   uint32_t head() const { return head_.load(std::memory_order_acquire); }
   void set_head(uint32_t h) {
     head_.store(h, std::memory_order_release);
-    published_head_ = h; // peer may RDMA-read this
+    // Release store so peer RDMA Reads of published_head observe the update
+    // (volatile alone was not enough under t48@11 o=1: server saw a stale
+    // Head, false-full resp ring, send_coalesced_resp spun out, client
+    // wait_rpc stalled with peek=0).
+    published_head_.store(h, std::memory_order_release);
   }
 
   MsgHeader* try_poll();
@@ -58,9 +62,9 @@ private:
   uint32_t              size_ = 0;
   uint32_t              tail_ = 0;
   std::atomic<uint32_t> head_{0};
-  // Separate cache-line-ish published head for remote RDMA reads.
-  // volatile so CPU stores are visible to the HCA for peer RDMA Reads.
-  alignas(64) volatile uint32_t published_head_ = 0;
+  // Separate cache line for peer RDMA Reads of Head (§4.1). Atomic release
+  // stores make updates visible to the HCA; the MR covers these bytes.
+  alignas(64) std::atomic<uint32_t> published_head_{0};
   bool                  hugepage_ = false;
 };
 

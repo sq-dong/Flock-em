@@ -6,9 +6,27 @@
 #include <infiniband/verbs.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <thread>
 
 namespace flock {
+
+// Park while waiting on another thread's store (e.g. MCS next link).
+// Tight cpu_relax under 23×32 oversubscription starves the enqueuer that
+// must publish last->next, livelocking swing_or_next (o=1 + coalesce).
+inline void tcq_wait_park(uint64_t spins) {
+  if (spins < 64) {
+    cpu_relax();
+    return;
+  }
+  if (spins < 256) {
+    std::this_thread::yield();
+    return;
+  }
+  std::this_thread::sleep_for(
+      std::chrono::microseconds(spins < 1024 ? 20 : 100));
+}
 
 // Hot atomics touched by different threads live on separate cache lines to
 // avoid false sharing on the TCQ leader/follower handshake.
@@ -61,9 +79,13 @@ public:
                                       std::memory_order_acquire)) {
       return nullptr;
     }
+    // CAS failed ⇒ another thread exchanged onto tail after `last` but may
+    // not have stored last->next yet. Must not busy-spin: that thread needs
+    // a core to publish the link.
     TcqNode* n = nullptr;
+    uint64_t spins = 0;
     while ((n = last->next.load(std::memory_order_acquire)) == nullptr)
-      cpu_relax();
+      tcq_wait_park(spins++);
     return n;
   }
 

@@ -21,12 +21,12 @@ bool RingBuffer::init(RdmaDevice& dev, uint32_t bytes) {
   int access = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE |
                IBV_ACCESS_REMOTE_READ;
   mr_ = dev.reg_mr(buf_, size_, access);
-  ctrl_mr_ = dev.reg_mr(const_cast<uint32_t*>(&published_head_),
-                        sizeof(published_head_),
+  ctrl_mr_ = dev.reg_mr(reinterpret_cast<uint32_t*>(&published_head_),
+                        sizeof(uint32_t),
                         IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ |
                             IBV_ACCESS_REMOTE_WRITE);
-  head_.store(0);
-  published_head_ = 0;
+  head_.store(0, std::memory_order_relaxed);
+  published_head_.store(0, std::memory_order_relaxed);
   tail_ = 0;
   return true;
 }

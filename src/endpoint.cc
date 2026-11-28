@@ -129,6 +129,12 @@ static int drain_resp_ring(ConnHandle* self, QpEndpoint* ep) {
             FLOCK_LOG("drop resp tid=%u seq=%u (pending miss) n=%llu",
                       meta->thread_id, meta->seq_id, (unsigned long long)d);
         }
+      } else {
+        static std::atomic<uint64_t> no_tls{0};
+        uint64_t d = no_tls.fetch_add(1, std::memory_order_relaxed) + 1;
+        if ((d & 0xff) == 1)
+          FLOCK_LOG("drop resp tid=%u seq=%u (no tls) n=%llu",
+                    meta->thread_id, meta->seq_id, (unsigned long long)d);
       }
     }
     ep->local_resp.consume(hdr);
@@ -376,7 +382,7 @@ void ConnHandle::start_workers() {
           if (n == 0) {
             // 23×4 busy-spin shards starve credit bg / peer progress on
             // overloaded single-host fan-in; yield periodically when idle.
-            if ((++idle & 4095) == 0) std::this_thread::yield();
+            if ((++idle & 1023) == 0) std::this_thread::yield();
             else cpu_relax();
           } else {
             idle = 0;
@@ -398,7 +404,9 @@ void ConnHandle::start_workers() {
       uint32_t idle = 0;
       while (run_bg.load(std::memory_order_acquire)) {
         if (poll_responses() == 0) {
-          if ((++idle & 8191) == 0) std::this_thread::yield();
+          // Yield less eagerly — t48@11 o=1 coalesce needs the dedicated
+          // drain thread to stay hot or wait_rpc stalls with full credits.
+          if ((++idle & 65535) == 0) std::this_thread::yield();
           else cpu_relax();
         } else {
           idle = 0;
@@ -563,22 +571,33 @@ bool ConnHandle::post_selective_write_ex(QpEndpoint* ep, uint64_t laddr,
   if (sig) {
     ibv_wc wc{};
     int spins = 0;
-    while (poll_cq(ep->send_cq, 1, &wc) == 0) {
-      if (++spins == 20'000'000) {
-        ibv_qp_attr qa{};
-        ibv_qp_init_attr ia{};
-        ibv_query_qp(ep->qp, &qa, IBV_QP_STATE, &ia);
-        if (wait_ok_soft) {
-          // WR already posted — caller must not resend; keep going.
-          FLOCK_LOG("selective write CQ timeout qp%u state=%d (soft)", ep->id,
-                    (int)qa.qp_state);
-          ep->unsignaled.store(0, std::memory_order_relaxed);
-          return true;
+    // Same SQ carries RPC / credit / head-read CQEs. Keep §7 selective
+    // signal policy; only ignore foreign-namespace CQEs so a stale head-read
+    // cannot retire this signaled Write early.
+    const uint64_t want_ns = wr_id & 0xF00000000ULL;
+    for (;;) {
+      while (poll_cq(ep->send_cq, 1, &wc) == 0) {
+        if (++spins == 20'000'000) {
+          ibv_qp_attr qa{};
+          ibv_qp_init_attr ia{};
+          ibv_query_qp(ep->qp, &qa, IBV_QP_STATE, &ia);
+          if (wait_ok_soft) {
+            // WR already posted — caller must not resend; keep going.
+            FLOCK_LOG("selective write CQ timeout qp%u state=%d (soft)", ep->id,
+                      (int)qa.qp_state);
+            ep->unsignaled.store(0, std::memory_order_relaxed);
+            return true;
+          }
+          FLOCK_CHECK(false, "selective write CQ timeout qp_state=%d",
+                      (int)qa.qp_state);
         }
-        FLOCK_CHECK(false, "selective write CQ timeout qp_state=%d",
-                    (int)qa.qp_state);
+        cpu_relax();
       }
-      cpu_relax();
+      if ((wc.wr_id & 0xF00000000ULL) != want_ns) {
+        ep->unsignaled.store(0, std::memory_order_relaxed);
+        continue;
+      }
+      break;
     }
     // A signaled CQE reclaims prior unsignaled WRs on this SQ (RC ordering).
     poll_send_cq(ep);
@@ -611,38 +630,52 @@ void ConnHandle::post_selective_write(QpEndpoint* ep, uint64_t laddr,
 bool ConnHandle::refresh_remote_head(QpEndpoint* ep) {
   // §4.1: RDMA Read peer's published Head when piggyback is stale.
   // Soft-fail on transient WC errors (RETRY_EXC=12 / RNR=13): aborting the
-  // whole server on one congested QP killed fig11 mid-run.
+  // whole server on one congested QP killed fig11 mid-run. Retry a few times
+  // — a single failed read under t48 fan-in left remote_head stale and the
+  // resp ring looked permanently full (client peek=0, wait_rpc stuck).
   MrInfo& hi = is_server ? ep->remote_resp_head : ep->remote_req_head;
   if (hi.addr == 0) return false;
-  if (!post_read(ep->qp, reinterpret_cast<uint64_t>(&ep->head_scratch),
-                 ep->head_scratch_mr->lkey, hi.addr, hi.rkey, sizeof(uint32_t),
-                 /*signal=*/true, kWrIdHeadMask | ep->id)) {
-    return false;
-  }
-  ibv_wc wc{};
-  int spins = 0;
-  for (;;) {
-    while (poll_cq(ep->send_cq, 1, &wc) == 0) {
-      if (++spins > 50'000'000) {
-        FLOCK_LOG("head read CQ timeout qp%u", ep->id);
-        return false;
-      }
-      cpu_relax();
-    }
-    // Drain any stale CQEs; only accept our head-read wr_id.
-    if ((wc.wr_id & 0xF00000000ULL) != kWrIdHeadMask) {
-      ep->unsignaled.store(0, std::memory_order_relaxed);
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    if (!post_read(ep->qp, reinterpret_cast<uint64_t>(&ep->head_scratch),
+                   ep->head_scratch_mr->lkey, hi.addr, hi.rkey, sizeof(uint32_t),
+                   /*signal=*/true, kWrIdHeadMask | ep->id)) {
+      for (int b = 0; b < 64 * (attempt + 1); ++b) cpu_relax();
       continue;
     }
-    break;
+    ibv_wc wc{};
+    int spins = 0;
+    bool got = false;
+    for (;;) {
+      while (poll_cq(ep->send_cq, 1, &wc) == 0) {
+        if (++spins > 20'000'000) {
+          FLOCK_LOG("head read CQ timeout qp%u", ep->id);
+          got = false;
+          break;
+        }
+        if ((spins & 1023) == 0) std::this_thread::yield();
+        else cpu_relax();
+      }
+      if (spins > 20'000'000) break;
+      // Drain any stale CQEs; only accept our head-read wr_id.
+      if ((wc.wr_id & 0xF00000000ULL) != kWrIdHeadMask) {
+        ep->unsignaled.store(0, std::memory_order_relaxed);
+        continue;
+      }
+      got = true;
+      break;
+    }
+    ep->unsignaled.store(0, std::memory_order_relaxed);
+    if (!got) continue;
+    if (wc.status != IBV_WC_SUCCESS) {
+      FLOCK_LOG("head read wc %d qp%u (soft)", wc.status, ep->id);
+      for (int b = 0; b < 64 * (attempt + 1); ++b) cpu_relax();
+      continue;
+    }
+    // RDMA Read of published Head is authoritative (unlike piggybacks).
+    ep->remote_head = ep->head_scratch;
+    return true;
   }
-  ep->unsignaled.store(0, std::memory_order_relaxed);
-  if (wc.status != IBV_WC_SUCCESS) {
-    FLOCK_LOG("head read wc %d qp%u (soft)", wc.status, ep->id);
-    return false;
-  }
-  ep->remote_head = ep->head_scratch;
-  return true;
+  return false;
 }
 
 void ConnHandle::request_credits(QpEndpoint* ep) {
@@ -740,7 +773,11 @@ uint32_t ConnHandle::remote_alloc(QpEndpoint* ep, uint32_t need, bool for_req,
                            kWrIdRpcMask | 0xA00 | ep->id),
                 "wrap pad");
     ibv_wc wc{};
-    while (poll_cq(ep->send_cq, 1, &wc) == 0) cpu_relax();
+    for (uint64_t pad_spins = 0; poll_cq(ep->send_cq, 1, &wc) == 0;
+         ++pad_spins) {
+      if ((pad_spins & 1023) == 0) std::this_thread::yield();
+      else cpu_relax();
+    }
     FLOCK_CHECK(wc.status == IBV_WC_SUCCESS, "wrap pad wc %d", wc.status);
     ep->unsignaled.store(0, std::memory_order_relaxed);
     ep->remote_tail = 0;
@@ -772,13 +809,18 @@ uint32_t ConnHandle::remote_alloc(QpEndpoint* ep, uint32_t need, bool for_req,
   // holding the lock across an infinite spin deadlocks req/resp rings.
   // Do NOT call poll_credits here: it re-locks send_mu (non-recursive).
   // Client helpers only try-lock resp rings so we never block behind waiters.
+  // Resp-path (server→client): under o=1 all client threads may be in
+  // wait_rpc with no request piggybacks — Head refresh is the only free-space
+  // signal. Poll it more often than the request-path cadence.
+  const uint64_t refresh_mask = for_req ? 0x3fffull : 0x3ffull;
   for (uint64_t spin = 0;; ++spin) {
     if (max_spins && spin >= max_spins) return UINT32_MAX;
-    if ((spin & 0x3fff) == 0) {
+    if ((spin & refresh_mask) == 0) {
       send_lk.unlock();
       // Rare: only try-drain resp rings (no send-CQ steal / all-QP renew spam).
       if (!is_server) poll_responses_try();
-      std::this_thread::sleep_for(std::chrono::microseconds(50));
+      std::this_thread::sleep_for(
+          std::chrono::microseconds(for_req ? 50 : 20));
       send_lk.lock();
       refresh_remote_head(ep);
     }
@@ -854,24 +896,52 @@ bool ConnHandle::send_coalesced_rpc(QpEndpoint* ep, TcqNode** nodes,
     meta->seq_id = nodes[i]->seq_id;
     cursor += sizeof(MsgMeta);
     nodes[i]->slot_ptr = cursor;
+    // Leader copies every payload itself. Waiting for followers' copy_done
+    // deadlocks under o=1 × many threads: leaders busy-wait (or even park)
+    // while followers sleep in follower_park before observing slot_ready
+    // (fig10_with_o1 hang; fig10_without_o1 / max_coalesce=1 OK). Payloads
+    // live in each thread's Slot::req_buf until wait_rpc finishes.
+    if (nodes[i]->payload && nodes[i]->payload_len)
+      std::memcpy(cursor, nodes[i]->payload, nodes[i]->payload_len);
+    nodes[i]->copy_done.store(true, std::memory_order_release);
     nodes[i]->slot_ready.store(true, std::memory_order_release);
     cursor += nodes[i]->payload_len;
-  }
-
-  std::memcpy(nodes[0]->slot_ptr, nodes[0]->payload, nodes[0]->payload_len);
-  nodes[0]->copy_done.store(true, std::memory_order_release);
-  if (n > 1) {
-    send_lk.unlock();
-    for (uint16_t i = 1; i < n; ++i) {
-      while (!nodes[i]->copy_done.load(std::memory_order_acquire)) cpu_relax();
-    }
-    send_lk.lock();
   }
   *reinterpret_cast<uint64_t*>(base + total - sizeof(uint64_t)) = hdr->canary;
 
   post_selective_write(ep, reinterpret_cast<uint64_t>(base),
                        ep->local_req.lkey(), ep->remote_req.addr + off,
                        ep->remote_req.rkey, total, kWrIdRpcMask | ep->id);
+  // Keep §7 selective on the data WR. If it was unsignaled, post a small
+  // signaled WRITE as a barrier before publishing done: RC ordering makes
+  // its CQE prove the data DMA finished. Skipping this under t48@11 o=1
+  // coalesce left requests in-SQ while followers waited in wait_rpc
+  // (server never saw canaries; client peek=0). Forcing the *data* WR to
+  // signal is not enough — the first WR after a natural signal can still
+  // leave unsignaled>0 with no wait.
+  if (ep->unsignaled.load(std::memory_order_relaxed) > 0) {
+    const uint64_t flush_id = kWrIdRpcMask | 0xF00 | ep->id;
+    FLOCK_CHECK(post_write(ep->qp, reinterpret_cast<uint64_t>(base),
+                           ep->local_req.lkey(), ep->remote_req.addr + off,
+                           ep->remote_req.rkey,
+                           static_cast<uint32_t>(sizeof(MsgHeader)),
+                           /*signal=*/true, flush_id),
+                "req flush");
+    ibv_wc wc{};
+    for (uint64_t sp = 0;;) {
+      while (poll_cq(ep->send_cq, 1, &wc) == 0) {
+        if ((++sp & 1023) == 0) std::this_thread::yield();
+        else cpu_relax();
+      }
+      if ((wc.wr_id & 0xF00000000ULL) != kWrIdRpcMask) {
+        ep->unsignaled.store(0, std::memory_order_relaxed);
+        continue;
+      }
+      break;
+    }
+    FLOCK_CHECK(wc.status == IBV_WC_SUCCESS, "req flush wc %d", wc.status);
+    ep->unsignaled.store(0, std::memory_order_relaxed);
+  }
   send_lk.unlock();
 
   ep->credit.record_coalesce(n);
@@ -906,17 +976,23 @@ void ConnHandle::leader_rpc_batch(QpEndpoint* ep, TcqNode* head) {
       uint16_t send_n =
           std::min(n, static_cast<uint16_t>(std::min<int32_t>(cred, n)));
       if (send_coalesced_rpc(ep, batch, send_n)) {
+        // CRITICAL: swing/promote BEFORE done=true. With o=1 a follower in
+        // this batch returns from submit as soon as done is set, finishes
+        // wait_rpc, and reuses the same TcqNode — enqueue() clears
+        // last->next. If we swing_or_next(last) after that, we spin forever
+        // on a nullptr next (fig10_with_o1 / t32_o1 hang; --no-coalesce OK
+        // because n=1 last is the leader's own node, not yet reused).
+        TcqNode* last = batch[send_n - 1];
+        TcqNode* rest = nullptr;
+        if (send_n < n) {
+          rest = batch[send_n];
+        } else {
+          rest = ep->tcq.swing_or_next(last);
+        }
         for (uint16_t i = 0; i < send_n; ++i)
           batch[i]->done.store(true, std::memory_order_release);
-        TcqNode* last = batch[send_n - 1];
-        if (send_n < n) {
-          // Partial batch: promote the first unsent node as next leader.
-          batch[send_n]->promote_leader.store(true, std::memory_order_release);
-        } else {
-          TcqNode* rest = ep->tcq.swing_or_next(last);
-          if (rest)
-            rest->promote_leader.store(true, std::memory_order_release);
-        }
+        if (rest)
+          rest->promote_leader.store(true, std::memory_order_release);
         return;
       }
     }
@@ -983,8 +1059,12 @@ void ConnHandle::leader_rpc_batch(QpEndpoint* ep, TcqNode* head) {
     }
 
     if ((spins % 2000) == 0)
-      FLOCK_LOG("leader credit wait qp%u credits=%d batch=%u active=%d",
-                ep->id, ep->credit.credits.load(), n, (int)!inactive);
+      FLOCK_LOG("leader credit wait qp%u credits=%d batch=%u active=%d "
+                "renew=%d unsig=%u head=%u tail=%u",
+                ep->id, ep->credit.credits.load(), n, (int)!inactive,
+                (int)ep->credit_renew_inflight.load(std::memory_order_relaxed),
+                ep->unsignaled.load(std::memory_order_relaxed), ep->remote_head,
+                ep->remote_tail);
     // Park like followers once the gap persists — credit livelock + busy
     // leaders starve resp_disp, which is what refills credits via piggy/ACK.
     if (spins < 64)
@@ -1018,10 +1098,10 @@ void ConnHandle::leader_mem_batch(QpEndpoint* ep, TcqNode* head) {
     ep->unsignaled.store(0, std::memory_order_relaxed);
   }
 
+  // Swing before done — same TcqNode reuse race as leader_rpc_batch.
+  TcqNode* rest = ep->tcq.swing_or_next(batch[n - 1]);
   for (uint16_t i = 0; i < n; ++i)
     batch[i]->done.store(true, std::memory_order_release);
-
-  TcqNode* rest = ep->tcq.swing_or_next(batch[n - 1]);
   if (rest)
     rest->promote_leader.store(true, std::memory_order_release);
 }
@@ -1062,6 +1142,22 @@ static void follower_park(uint64_t spins) {
 }
 
 static void submit_rpc_node(ConnHandle* self, QpEndpoint* ep, TcqNode& node) {
+  const auto submit_t0 = std::chrono::steady_clock::now();
+  auto maybe_dump_submit = [&](const char* where) {
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - submit_t0)
+                        .count();
+    if (ms < 2000) return;
+    FLOCK_LOG("submit stall (%s) tid=%u seq=%u qp%u credits=%d done=%d "
+              "slot=%d promote=%d renew=%d unsig=%u",
+              where, node.thread_id, node.seq_id, ep->id,
+              ep->credit.credits.load(std::memory_order_relaxed),
+              (int)node.done.load(std::memory_order_relaxed),
+              (int)node.slot_ready.load(std::memory_order_relaxed),
+              (int)node.promote_leader.load(std::memory_order_relaxed),
+              (int)ep->credit_renew_inflight.load(std::memory_order_relaxed),
+              ep->unsignaled.load(std::memory_order_relaxed));
+  };
   // §8.3.1 FaRM-like: exclusive spinlock around a single-RPC post (no TCQ).
   if (self->cfg.use_spinlock) {
     std::lock_guard<std::mutex> farm(ep->farm_mu);
@@ -1069,9 +1165,10 @@ static void submit_rpc_node(ConnHandle* self, QpEndpoint* ep, TcqNode& node) {
     int spins = 0;
     while (!self->send_coalesced_rpc(ep, batch, 1)) {
       if (!self->is_server) self->poll_responses_try();
-      if ((++spins % 2000) == 0)
+      if ((++spins % 2000) == 0) {
+        maybe_dump_submit("farm");
         std::this_thread::sleep_for(std::chrono::microseconds(50));
-      else
+      } else
         cpu_relax();
     }
     node.done.store(true, std::memory_order_release);
@@ -1103,13 +1200,19 @@ static void submit_rpc_node(ConnHandle* self, QpEndpoint* ep, TcqNode& node) {
           break;
         }
         // Rare help only — followers must not contend with resp_disp.
-        if ((++spins & 8191) == 0) self->poll_responses_try();
+        if ((++spins & 8191) == 0) {
+          maybe_dump_submit("follower-done");
+          self->poll_responses_try();
+        }
         follower_park(spins);
       }
       break;
     }
     if (node.done.load(std::memory_order_acquire)) break;
-    if ((++spins & 8191) == 0) self->poll_responses_try();
+    if ((++spins & 8191) == 0) {
+      maybe_dump_submit("follower-slot");
+      self->poll_responses_try();
+    }
     follower_park(spins);
   }
 }
@@ -1176,6 +1279,8 @@ int ConnHandle::wait_rpc(uint32_t seq, void* resp_buf, uint32_t resp_cap,
   // notify races.
   {
     uint64_t spins = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    bool dumped = false;
     while (!pend_ptr->ready.load(std::memory_order_acquire)) {
       int got = poll_responses_try();
       if (pend_ptr->ready.load(std::memory_order_acquire)) break;
@@ -1185,6 +1290,35 @@ int ConnHandle::wait_rpc(uint32_t seq, void* resp_buf, uint32_t resp_cap,
       }
       if ((++spins & 63) == 0) {
         for (auto& ep : qps) maybe_renew_credits(ep.get());
+      }
+      {
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - t0)
+                            .count();
+        // t48@11 coalesce: if resp_disp lags, a rare blocking drain recovers
+        // without the every-wakeup try_lock stampede that hung t32.
+        if (ms >= 500 && (spins & 4095) == 0) poll_responses();
+        if (!dumped && ms > 2000) {
+          dumped = true;
+          for (auto& ep : qps) {
+            MsgHeader* rh = nullptr;
+            {
+              std::unique_lock<std::mutex> rl(ep->resp_mu, std::try_to_lock);
+              if (rl.owns_lock()) rh = ep->local_resp.try_poll();
+            }
+            FLOCK_LOG(
+                "wait_rpc stall tid=%u seq=%u qp%u credits=%d active=%d "
+                "renew=%d unsig=%u req_h=%u req_t=%u resp_h=%u peek=%d "
+                "out=%u",
+                tls->tid, seq, ep->id,
+                ep->credit.credits.load(std::memory_order_relaxed),
+                (int)ep->credit.active.load(std::memory_order_relaxed),
+                (int)ep->credit_renew_inflight.load(std::memory_order_relaxed),
+                ep->unsignaled.load(std::memory_order_relaxed), ep->remote_head,
+                ep->remote_tail, ep->local_resp.head(), rh ? 1 : 0,
+                tls->outstanding.load(std::memory_order_relaxed));
+          }
+        }
       }
       std::unique_lock<std::mutex> lk(pend_ptr->mu);
       if (pend_ptr->ready.load(std::memory_order_acquire)) break;
@@ -1315,7 +1449,15 @@ bool ConnHandle::send_coalesced_resp(QpEndpoint* ep,
   // Return false and let the dispatcher retry after the client drains.
   uint32_t off =
       remote_alloc(ep, total, false, send_lk, /*max_spins=*/250'000);
-  if (off == UINT32_MAX) return false;
+  if (off == UINT32_MAX) {
+    static std::atomic<uint64_t> resp_full{0};
+    uint64_t c = resp_full.fetch_add(1, std::memory_order_relaxed) + 1;
+    if ((c & 0x3ff) == 1)
+      FLOCK_LOG("resp alloc full qp%u need=%u head=%u tail=%u n=%llu", ep->id,
+                total, ep->remote_head, ep->remote_tail,
+                (unsigned long long)c);
+    return false;
+  }
 
   char* base = ep->local_resp.data() + off;
   auto* hdr = reinterpret_cast<MsgHeader*>(base);
