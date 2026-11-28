@@ -29,7 +29,10 @@ constexpr uint32_t kMaxHandlers           = 256;
 constexpr uint32_t kMaxQPsPerConn         = 64;
 constexpr uint32_t kQPDepth               = 512;
 constexpr uint32_t kSchedIntervalUs       = 50000; // 50ms Alg.1 / Eq.1 tick
-constexpr uint32_t kInlineThresh          = 64;
+constexpr uint32_t kInlineThresh          = 64;   // paper payload threshold
+// WQE inline budget (§7): single 64B RPC ≈ 112B on the wire (hdr+meta+canary).
+// Disabled previously (max_inline_data=0); mlx5 comfortably supports ≥256.
+constexpr uint32_t kMaxInlineData         = 256;
 constexpr uint32_t kMaxClients            = 64;   // single-machine fan-in sim
 constexpr uint32_t kSizeHistBins          = 32;
 constexpr uint32_t kMaxOutstanding        = 16;   // paper uses up to 8

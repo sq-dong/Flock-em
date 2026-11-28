@@ -85,8 +85,17 @@ ibv_qp* create_rc_qp(ibv_pd* pd, ibv_cq* send_cq, ibv_cq* recv_cq,
   attr.cap.max_recv_wr  = depth;
   attr.cap.max_send_sge = 1;
   attr.cap.max_recv_sge = 1;
-  attr.cap.max_inline_data = 0; // disable inline
-  ibv_qp* qp = ibv_create_qp(pd, &attr);
+  // Prefer paper-style inline for small RDMA Writes; fall back if the HCA
+  // rejects the requested WQE inline budget.
+  uint32_t inline_budget = kMaxInlineData;
+  ibv_qp* qp = nullptr;
+  while (!qp) {
+    attr.cap.max_inline_data = inline_budget;
+    qp = ibv_create_qp(pd, &attr);
+    if (qp) break;
+    if (inline_budget == 0) break;
+    inline_budget = (inline_budget > 64) ? inline_budget / 2 : 0;
+  }
   FLOCK_CHECK(qp, "create_qp");
   return qp;
 }
@@ -179,6 +188,8 @@ bool post_write(ibv_qp* qp, uint64_t laddr, uint32_t lkey, uint64_t raddr,
   wr.num_sge = 1;
   wr.opcode  = IBV_WR_RDMA_WRITE;
   wr.send_flags = signal ? IBV_SEND_SIGNALED : 0;
+  // §7: inline small Writes (64B RPC msgs fit; large/coalesced skip).
+  if (len <= kMaxInlineData) wr.send_flags |= IBV_SEND_INLINE;
   wr.wr.rdma.remote_addr = raddr;
   wr.wr.rdma.rkey        = rkey;
   return post_send(qp, &wr);
@@ -197,6 +208,7 @@ bool post_write_imm(ibv_qp* qp, uint64_t laddr, uint32_t lkey, uint64_t raddr,
   wr.num_sge = 1;
   wr.opcode  = IBV_WR_RDMA_WRITE_WITH_IMM;
   wr.send_flags = signal ? IBV_SEND_SIGNALED : 0;
+  if (len <= kMaxInlineData) wr.send_flags |= IBV_SEND_INLINE;
   wr.imm_data = imm;
   wr.wr.rdma.remote_addr = raddr;
   wr.wr.rdma.rkey        = rkey;
