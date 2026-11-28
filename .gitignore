@@ -18,3 +18,8 @@ repro/results/
 *.a
 *.log
 *.pid
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
