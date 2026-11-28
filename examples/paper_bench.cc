@@ -10,7 +10,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <new>
 #include <numeric>
+#include <sys/mman.h>
 #include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -19,6 +21,13 @@
 #include <vector>
 
 using clk = std::chrono::steady_clock;
+
+// Cross-process gate: stagger connects only, then release all clients into the
+// RPC phase together so Σops/max(client_sec) measures concurrent fan-in.
+struct StartGate {
+  std::atomic<int> ready{0};
+  std::atomic<int> go{0};
+};
 
 struct LatSample {
   // Store us as uint32 — enough for RPC latencies
@@ -52,7 +61,7 @@ struct ClientResult {
 
 static ClientResult run_client(const char* host, flock::Config cfg, int threads,
                                int outstanding, int iters, int payload,
-                               int large_pct, int large_size) {
+                               int large_pct, int large_size, StartGate* gate) {
   using namespace flock;
   ConnHandle* conn = fl_connect(host, cfg);
 
@@ -114,8 +123,13 @@ static ClientResult run_client(const char* host, flock::Config cfg, int threads,
     });
   }
 
-  // Server TCP fan-in barrier is inside fl_connect — start as soon as threads
-  // are armed.
+  // Wait until every client has connected, then start the timed RPC window
+  // together (paper concurrent-fan-in throughput).
+  if (gate) {
+    gate->ready.fetch_add(1, std::memory_order_acq_rel);
+    while (!gate->go.load(std::memory_order_acquire))
+      ;
+  }
   auto wall0 = clk::now();
   start.store(true, std::memory_order_release);
   for (auto& th : ths) th.join();
@@ -190,10 +204,18 @@ int main(int argc, char** argv) {
 
   static constexpr int kMaxClients = 512;
   FLOCK_CHECK(n_clients >= 1 && n_clients <= kMaxClients, "clients");
+
+  auto* gate = static_cast<StartGate*>(mmap(
+      nullptr, sizeof(StartGate), PROT_READ | PROT_WRITE,
+      MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+  FLOCK_CHECK(gate != MAP_FAILED, "mmap StartGate");
+  new (gate) StartGate{};
+
   std::vector<std::array<int, 2>> pipes(static_cast<size_t>(n_clients));
   std::vector<pid_t> kids;
   kids.reserve(static_cast<size_t>(n_clients));
-  // Stagger connects; cap delay so large fan-in (fig12) still starts promptly.
+  // Stagger connects only; RPC phase waits on StartGate so thrpt reflects
+  // concurrent fan-in (paper §8.4), not serialized start windows.
   const useconds_t stagger_us =
       (n_clients <= 64) ? 30000u : static_cast<useconds_t>(2'000'000u / n_clients);
   for (int i = 0; i < n_clients; ++i) {
@@ -205,7 +227,7 @@ int main(int argc, char** argv) {
       usleep(static_cast<useconds_t>(i) * stagger_us);
       ClientResult r =
           run_client(host, cfg, threads, outstanding, iters, payload, large_pct,
-                     large_size);
+                     large_size, gate);
       // Publish result before process exit; TCP may already be closed inside
       // run_client — parent collects via pipe independently of peer-close.
       write_result(pipes[static_cast<size_t>(i)][1], r);
@@ -216,8 +238,30 @@ int main(int argc, char** argv) {
     kids.push_back(pid);
   }
 
+  // Release the RPC window once every client has connected and armed threads.
+  {
+    const auto t0 = clk::now();
+    while (gate->ready.load(std::memory_order_acquire) < n_clients) {
+      auto elapsed = std::chrono::duration<double>(clk::now() - t0).count();
+      if (elapsed > 2.0 &&
+          static_cast<int>(elapsed) % 2 == 0) {
+        std::fprintf(stderr, "[bench] connect barrier %d/%d ready\n",
+                     gate->ready.load(std::memory_order_relaxed), n_clients);
+        std::fflush(stderr);
+        // avoid spamming every loop iteration
+        usleep(1'000'000);
+      } else {
+        usleep(1000);
+      }
+    }
+    gate->go.store(1, std::memory_order_release);
+    std::fprintf(stderr, "[bench] RPC barrier released (%d clients)\n",
+                 n_clients);
+    std::fflush(stderr);
+  }
   uint64_t total_ops = 0;
   double max_sec = 0;
+  int ok_clients = 0;
   LatSample meds, p99s;
   // Collect results as children finish (any order) so one hung client does not
   // hide which peers already completed.
@@ -265,26 +309,37 @@ int main(int argc, char** argv) {
         // parent exit while siblings still ran (false FAIL in 2s).
         continue;
       }
-      std::fprintf(stderr, "[bench] client %d done ops=%llu med=%.1f\n", i,
-                   (unsigned long long)r.ops, r.med_us);
+      std::fprintf(stderr, "[bench] client %d done ops=%llu med=%.1f sec=%.4f\n",
+                   i, (unsigned long long)r.ops, r.med_us, r.sec);
       std::fflush(stderr);
       total_ops += r.ops;
       if (r.sec > max_sec) max_sec = r.sec;
       meds.add(static_cast<uint32_t>(r.med_us));
       p99s.add(static_cast<uint32_t>(r.p99_us));
+      ++ok_clients;
     }
   }
 
   if (total_ops == 0 || max_sec <= 0) {
     std::fprintf(stderr, "[bench] no successful clients\n");
+    munmap(gate, sizeof(StartGate));
     return 1;
   }
+  // Same aggregation as before (Σops / max client RPC wall). Valid only when
+  // clients share a synchronized RPC window (StartGate above); without that
+  // gate, stagger makes max(sec) a single-client duration and inflates thrpt.
   double thrpt_mops = total_ops / max_sec / 1e6;
+  std::fprintf(stderr,
+               "[bench] ok=%d/%d ops=%llu max_client_sec=%.4f mops=%.4f\n",
+               ok_clients, n_clients, (unsigned long long)total_ops, max_sec,
+               thrpt_mops);
+  std::fflush(stderr);
   // CSV: tag,clients,threads,outstanding,payload,mops,med_us,p99_us
   // For fig11 large-mix, report large_size in the payload column.
   const int csv_payload = (large_pct > 0) ? large_size : payload;
   std::printf("%s,%d,%d,%d,%d,%.4f,%.1f,%.1f\n", tag, n_clients, threads,
               outstanding, csv_payload, thrpt_mops, meds.mean(), p99s.mean());
   std::fflush(stdout);
+  munmap(gate, sizeof(StartGate));
   return 0;
 }

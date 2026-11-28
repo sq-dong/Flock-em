@@ -388,7 +388,15 @@ def plot_fig12():
                 markersize=7, markeredgewidth=1.4, linewidth=1.5,
                 fillstyle=st.get("fillstyle", "full"), label=st["label"],
             )
-        style_axes(ax, ylab, "# clients", ylim=nice_ylim(series_ys))
+        # fig12(c): keep linear scale; cap near data max (avoid 50k empty headroom).
+        if field == "p99_us":
+            finite = [v for v in series_ys if v == v and v > 0]
+            hi = math.ceil(max(finite) / 5000.0) * 5000.0 if finite else 30000.0
+            ylim = (0, hi)
+            style_axes(ax, ylab, "# clients", ylim=ylim)
+            ax.set_yticks(np.arange(0, hi + 1, 5000))
+        else:
+            style_axes(ax, ylab, "# clients", ylim=nice_ylim(series_ys))
         ax.set_title(title)
         if field == "mops":
             ax.legend(loc="upper left", fontsize=7)
