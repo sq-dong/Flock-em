@@ -14,12 +14,14 @@
 
 namespace flock {
 
-// Per-QP credit + contention state (sender view)
-struct QpCreditState {
-  std::atomic<int32_t> credits{0};
-  std::atomic<bool>    active{true};
+// Per-QP credit + contention state (sender view).
+// credits (resp path write) and active (sched write / send read) each own a
+// cache line — they used to sit adjacent to TCQ tail_ and each other.
+struct alignas(kCacheLine) QpCreditState {
+  alignas(kCacheLine) std::atomic<int32_t> credits{0};
+  alignas(kCacheLine) std::atomic<bool>    active{true};
   // Coalescing samples since last renew (for median)
-  uint32_t             samples[64]{};
+  alignas(kCacheLine) uint32_t             samples[64]{};
   uint32_t             n_samples = 0;
   uint32_t             sample_i  = 0;
   std::mutex           sample_mu;
@@ -47,8 +49,10 @@ struct QpCreditState {
   }
 };
 
-// Receiver-side: utilization Ui,j and QP redistribution (§5.1, Eq. 1)
-struct SenderUtil {
+// Receiver-side: utilization Ui,j and QP redistribution (§5.1, Eq. 1).
+// One SenderUtil per client in a dense array — pad to a full cache line so
+// note_activity on client i does not bounce client i±1's line.
+struct alignas(kCacheLine) SenderUtil {
   // Atomic: request-path note_activity must not take the shared sched mutex
   // (23 clients × dispatcher shards would serialize all RPCs).
   std::atomic<uint64_t> util_sum{0};
@@ -58,6 +62,8 @@ struct SenderUtil {
   std::atomic<bool> functioning{true};
   std::atomic<bool> registered{false};
 };
+static_assert(sizeof(SenderUtil) % kCacheLine == 0,
+              "SenderUtil must be cache-line sized to avoid array FS");
 
 class QpScheduler {
 public:

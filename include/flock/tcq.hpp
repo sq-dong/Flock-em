@@ -10,8 +10,10 @@
 
 namespace flock {
 
-struct TcqNode {
-  std::atomic<TcqNode*> next{nullptr};
+// Hot atomics touched by different threads live on separate cache lines to
+// avoid false sharing on the TCQ leader/follower handshake.
+struct alignas(kCacheLine) TcqNode {
+  alignas(kCacheLine) std::atomic<TcqNode*> next{nullptr};
 
   const void*  payload     = nullptr;
   uint32_t     payload_len = 0;
@@ -22,22 +24,22 @@ struct TcqNode {
   ibv_send_wr* mem_wr = nullptr;
   enum class Kind : uint8_t { Rpc, Memory } kind = Kind::Rpc;
 
-  std::atomic<bool> copy_done{false};
+  alignas(kCacheLine) std::atomic<bool> copy_done{false};
   std::atomic<bool> slot_ready{false};
   char*             slot_ptr = nullptr;
   uint32_t          slot_off = 0;
 
-  std::atomic<bool> done{false};
+  alignas(kCacheLine) std::atomic<bool> done{false};
   // §4.2 true handoff: previous leader promotes this node as new leader
   std::atomic<bool> promote_leader{false};
 
-  std::atomic<bool> resp_ready{false};
+  alignas(kCacheLine) std::atomic<bool> resp_ready{false};
   void*             resp_buf = nullptr;
   uint32_t          resp_len = 0;
   uint32_t          resp_cap = 0;
 };
 
-class ThreadCombiningQueue {
+class alignas(kCacheLine) ThreadCombiningQueue {
 public:
   bool enqueue(TcqNode* self) {
     self->next.store(nullptr, std::memory_order_relaxed);
@@ -68,7 +70,8 @@ public:
   void reset() { tail_.store(nullptr, std::memory_order_relaxed); }
 
 private:
-  std::atomic<TcqNode*> tail_{nullptr};
+  // Own a full line: QpEndpoint used to place credit state immediately after.
+  alignas(kCacheLine) std::atomic<TcqNode*> tail_{nullptr};
 };
 
 } // namespace flock

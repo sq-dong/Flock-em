@@ -57,30 +57,32 @@ struct QpEndpoint {
   uint32_t remote_tail = 0;
 
   // Local scratch for RDMA-read Head result
-  alignas(64) uint32_t head_scratch = 0;
+  alignas(kCacheLine) uint32_t head_scratch = 0;
   ibv_mr* head_scratch_mr = nullptr;
 
-  ThreadCombiningQueue tcq;
-  QpCreditState        credit;
+  // Each of these used to share cache lines with neighbors (tcq.tail_ ↔
+  // credit.credits was the worst multi-thread FS hotspot).
+  alignas(kCacheLine) ThreadCombiningQueue tcq;
+  alignas(kCacheLine) QpCreditState        credit;
 
   // Fig.9 FaRM-like: threads share this QP via spinlock (not TCQ).
-  std::mutex            farm_mu;
+  alignas(kCacheLine) std::mutex            farm_mu;
   // Only one thread may post+wait on send_cq / touch remote_* ring cursors.
-  std::mutex            send_mu;
+  alignas(kCacheLine) std::mutex            send_mu;
   // Serialize try_poll/consume on this QP's local_resp ring (§4.3 dispatcher).
   // Per-QP (not connection-wide): o=1 waiters must not serialize all QPs.
-  std::mutex            resp_mu;
+  alignas(kCacheLine) std::mutex            resp_mu;
   // At most one outstanding write-with-imm credit renew per QP.
-  std::atomic<bool>     credit_renew_inflight{false};
+  alignas(kCacheLine) std::atomic<bool>     credit_renew_inflight{false};
 
-  std::atomic<uint32_t> signal_counter{0};
-  std::atomic<uint32_t> unsignaled{0}; // outstanding unsignaled WRs
+  alignas(kCacheLine) std::atomic<uint32_t> signal_counter{0};
+  alignas(kCacheLine) std::atomic<uint32_t> unsignaled{0}; // outstanding unsignaled WRs
 
   std::vector<char> recv_bufs;
   ibv_mr*           recv_mr = nullptr;
 
   // §6: separate completion tracking
-  std::mutex                        mem_cv_mu;
+  alignas(kCacheLine) std::mutex                        mem_cv_mu;
   std::unordered_map<uint64_t, std::atomic<bool>*> mem_waiters;
 
   bool should_signal() {
@@ -109,8 +111,9 @@ struct ThreadLocalCtx {
   uint64_t n_reqs = 0;
   uint64_t total_bytes = 0;
 
-  // One TCQ node + buffers per outstanding slot (paper outstanding ≤ 8)
-  struct Slot {
+  // One TCQ node + buffers per outstanding slot (paper outstanding ≤ 8).
+  // alignas so adjacent slots do not share a line at the boundary (was %64=32).
+  struct alignas(kCacheLine) Slot {
     TcqNode           node{};
     char              req_buf[kMaxPayload]{};
     char              resp_buf[kMaxPayload]{};
@@ -120,6 +123,8 @@ struct ThreadLocalCtx {
     std::atomic<bool> submitted{false};
     std::atomic<bool> resp_ready{false};
   };
+  static_assert(sizeof(Slot) % kCacheLine == 0,
+                "Slot array stride must be cache-line aligned");
   Slot slots[kMaxOutstanding]{};
   TcqNode mem_node{}; // separate node for one-sided ops
 

@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -32,6 +33,7 @@ constexpr uint32_t kInlineThresh          = 64;
 constexpr uint32_t kMaxClients            = 64;   // single-machine fan-in sim
 constexpr uint32_t kSizeHistBins          = 32;
 constexpr uint32_t kMaxOutstanding        = 16;   // paper uses up to 8
+constexpr std::size_t kCacheLine          = 64;
 
 // wr_id namespaces — separate RPC vs memory completions (§6)
 constexpr uint64_t kWrIdRpcMask  = 0x100000000ULL;
