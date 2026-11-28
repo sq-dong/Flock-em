@@ -550,14 +550,16 @@ void ConnHandle::force_signal_flush(QpEndpoint* ep) {
   }
 }
 
-// §7: selective signaling — only wait for CQ on signaled WRs.
-void ConnHandle::post_selective_write(QpEndpoint* ep, uint64_t laddr,
-                                      uint32_t lkey, uint64_t raddr,
-                                      uint32_t rkey, uint32_t len,
-                                      uint64_t wr_id) {
+// §7 selective signaling: post Write; wait CQ only when signaled.
+// Returns false only if ibv_post_send fails. Soft-logs WC errors when
+// wait_ok_soft (server resp/credit path must not abort a live QP).
+bool ConnHandle::post_selective_write_ex(QpEndpoint* ep, uint64_t laddr,
+                                         uint32_t lkey, uint64_t raddr,
+                                         uint32_t rkey, uint32_t len,
+                                         uint64_t wr_id, bool wait_ok_soft) {
   const bool sig = ep->should_signal();
-  FLOCK_CHECK(post_write(ep->qp, laddr, lkey, raddr, rkey, len, sig, wr_id),
-              "selective write");
+  if (!post_write(ep->qp, laddr, lkey, raddr, rkey, len, sig, wr_id))
+    return false;
   if (sig) {
     ibv_wc wc{};
     int spins = 0;
@@ -566,19 +568,43 @@ void ConnHandle::post_selective_write(QpEndpoint* ep, uint64_t laddr,
         ibv_qp_attr qa{};
         ibv_qp_init_attr ia{};
         ibv_query_qp(ep->qp, &qa, IBV_QP_STATE, &ia);
+        if (wait_ok_soft) {
+          // WR already posted — caller must not resend; keep going.
+          FLOCK_LOG("selective write CQ timeout qp%u state=%d (soft)", ep->id,
+                    (int)qa.qp_state);
+          ep->unsignaled.store(0, std::memory_order_relaxed);
+          return true;
+        }
         FLOCK_CHECK(false, "selective write CQ timeout qp_state=%d",
                     (int)qa.qp_state);
       }
       cpu_relax();
     }
-    FLOCK_CHECK(wc.status == IBV_WC_SUCCESS, "selective write wc %d",
-                wc.status);
-    // Reclaim any other completions / mem waiters.
+    // A signaled CQE reclaims prior unsignaled WRs on this SQ (RC ordering).
     poll_send_cq(ep);
     ep->unsignaled.store(0, std::memory_order_relaxed);
+    if (wc.status != IBV_WC_SUCCESS) {
+      if (wait_ok_soft) {
+        FLOCK_LOG("selective write wc %d qp%u wr=%lx (soft)", wc.status,
+                  ep->id, (unsigned long)wr_id);
+        return true; // posted; caller must not resend the same seq
+      }
+      FLOCK_CHECK(false, "selective write wc %d", wc.status);
+    }
   } else {
     ep->unsignaled.fetch_add(1, std::memory_order_relaxed);
   }
+  return true;
+}
+
+// §7: selective signaling — only wait for CQ on signaled WRs.
+void ConnHandle::post_selective_write(QpEndpoint* ep, uint64_t laddr,
+                                      uint32_t lkey, uint64_t raddr,
+                                      uint32_t rkey, uint32_t len,
+                                      uint64_t wr_id) {
+  FLOCK_CHECK(post_selective_write_ex(ep, laddr, lkey, raddr, rkey, len, wr_id,
+                                      /*wait_ok_soft=*/false),
+              "selective write");
 }
 
 // Caller must hold ep->send_mu.
@@ -1259,20 +1285,17 @@ bool ConnHandle::post_credit_ack(QpEndpoint* ep, uint32_t grant) {
   hdr->credits = grant;
   hdr->reserved = 0;
   *reinterpret_cast<uint64_t*>(base + total - 8) = hdr->canary;
-  if (!post_write(ep->qp, reinterpret_cast<uint64_t>(base),
-                  ep->local_resp.lkey(), ep->remote_resp.addr + off,
-                  ep->remote_resp.rkey, total, true, kWrIdCredMask | 1)) {
+  // §7: credit ACK shares the resp SQ — selective signal with RPC WRs.
+  const uint64_t wr_id = kWrIdCredMask | 1 | ep->id;
+  if (!post_selective_write_ex(ep, reinterpret_cast<uint64_t>(base),
+                               ep->local_resp.lkey(),
+                               ep->remote_resp.addr + off,
+                               ep->remote_resp.rkey, total, wr_id,
+                               /*wait_ok_soft=*/true)) {
     FLOCK_LOG("credit ack post failed qp%u", ep->id);
     return false;
   }
   ep->remote_tail = (off + total) % cfg.ring_bytes;
-  ibv_wc wc{};
-  while (poll_cq(ep->send_cq, 1, &wc) == 0) cpu_relax();
-  ep->unsignaled.store(0, std::memory_order_relaxed);
-  if (wc.status != IBV_WC_SUCCESS) {
-    FLOCK_LOG("credit ack wc %d qp%u (soft)", wc.status, ep->id);
-    return false;
-  }
   return true;
 }
 
@@ -1320,31 +1343,26 @@ bool ConnHandle::send_coalesced_resp(QpEndpoint* ep,
   }
   *reinterpret_cast<uint64_t*>(base + total - sizeof(uint64_t)) = hdr->canary;
 
-  // Always signal+wait on responses. Unsignaled resp WRs advanced remote_tail
-  // before the client could observe a valid trailing canary; under o=1 the
-  // server then saw head=0 / ring-full and deadlocked.
+  // §7: selective signaling on the response path (same policy as client
+  // request WRs). Ring reuse is gated by remote_head, which only advances
+  // after the client observes the canary — so unsignaled posts are safe
+  // for local_resp buffer lifetime. SQ slots are reclaimed every
+  // kSelectiveSignalPeriod signaled WRs.
   //
   // Once the WRITE is posted, never return false: poll_requests_one would leave
   // the req header un-consumed and resend the same seq. The client already
   // completed that RPC (pending erased) → "drop resp pending miss", and the
   // stuck req head blocks every later request on this QP (t48_o1 7/23).
   const uint64_t wr_id = kWrIdRpcMask | 0xB0 | ep->id;
-  if (!post_write(ep->qp, reinterpret_cast<uint64_t>(base),
-                  ep->local_resp.lkey(), ep->remote_resp.addr + off,
-                  ep->remote_resp.rkey, total, /*signal=*/true, wr_id)) {
+  if (!post_selective_write_ex(ep, reinterpret_cast<uint64_t>(base),
+                               ep->local_resp.lkey(),
+                               ep->remote_resp.addr + off,
+                               ep->remote_resp.rkey, total, wr_id,
+                               /*wait_ok_soft=*/true)) {
     FLOCK_LOG("resp write post failed qp%u", ep->id);
     return false;
   }
   ep->remote_tail = (off + total) % sz;
-  ibv_wc wc{};
-  while (poll_cq(ep->send_cq, 1, &wc) == 0) cpu_relax();
-  ep->unsignaled.store(0, std::memory_order_relaxed);
-  if (wc.status != IBV_WC_SUCCESS)
-    FLOCK_LOG("resp wc %d qp%u (soft, no-retry)", wc.status, ep->id);
-  // Always succeed after post: returning false resends the same seq, the
-  // client drops it as pending-miss, and the un-consumed req head livelocks
-  // the QP (t48_o1 stragglers).
-  (void)wr_id;
   return true;
 }
 

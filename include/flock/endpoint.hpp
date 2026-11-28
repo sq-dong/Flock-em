@@ -288,6 +288,11 @@ private:
   void post_selective_write(QpEndpoint* ep, uint64_t laddr, uint32_t lkey,
                             uint64_t raddr, uint32_t rkey, uint32_t len,
                             uint64_t wr_id);
+  // Same as post_selective_write but returns false on post/CQ failure
+  // instead of aborting (server resp / credit-ACK path).
+  bool post_selective_write_ex(QpEndpoint* ep, uint64_t laddr, uint32_t lkey,
+                               uint64_t raddr, uint32_t rkey, uint32_t len,
+                               uint64_t wr_id, bool wait_ok_soft);
   void force_signal_flush(QpEndpoint* ep);
 };
 
