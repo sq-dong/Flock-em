@@ -218,17 +218,18 @@ fig12() {
     fi
     export FLOCK_BENCH_TIMEOUT="$to"
     echo "[fig12] clients=$c iters=$it timeout=${to}s"
+    # --rpc-barrier: align RPC start after all connects (fig12 only).
     tag="fig12_1t1q_c${c}"
     echo ">>> $tag"
-    line=$(run_one "$c" 1 "$OUT" "$it" "$tag" --qps 1)
+    line=$(run_one "$c" 1 "$OUT" "$it" "$tag" --qps 1 --rpc-barrier)
     echo "$line" | tee -a "$csv"
     tag="fig12_2t1q_c${c}"
     echo ">>> $tag"
-    line=$(run_one "$c" 2 "$OUT" "$it" "$tag" --qps 1)
+    line=$(run_one "$c" 2 "$OUT" "$it" "$tag" --qps 1 --rpc-barrier)
     echo "$line" | tee -a "$csv"
     tag="fig12_2t2q_c${c}"
     echo ">>> $tag"
-    line=$(run_one "$c" 2 "$OUT" "$it" "$tag" --qps 2 --no-coalesce)
+    line=$(run_one "$c" 2 "$OUT" "$it" "$tag" --qps 2 --no-coalesce --rpc-barrier)
     echo "$line" | tee -a "$csv"
   done
   export FLOCK_BENCH_TIMEOUT="$old_to"

@@ -173,6 +173,9 @@ int main(int argc, char** argv) {
   int large_pct = 0;
   int large_size = 1024;
   const char* tag = "run";
+  // Fig.12 only: sync RPC start after all connects. Other figs keep legacy
+  // stagger-and-go (connect then immediately issue RPCs).
+  bool rpc_barrier = false;
 
   for (int i = 1; i < argc; ++i) {
     auto eq = [&](const char* s) { return std::strcmp(argv[i], s) == 0; };
@@ -197,6 +200,7 @@ int main(int argc, char** argv) {
     else if (eq("--large-size") && i + 1 < argc)
       large_size = std::atoi(argv[++i]);
     else if (eq("--tag") && i + 1 < argc) tag = argv[++i];
+    else if (eq("--rpc-barrier")) rpc_barrier = true;
   }
 
   FLOCK_CHECK(outstanding >= 1 && outstanding <= (int)kMaxOutstanding,
@@ -205,17 +209,20 @@ int main(int argc, char** argv) {
   static constexpr int kMaxClients = 512;
   FLOCK_CHECK(n_clients >= 1 && n_clients <= kMaxClients, "clients");
 
-  auto* gate = static_cast<StartGate*>(mmap(
-      nullptr, sizeof(StartGate), PROT_READ | PROT_WRITE,
-      MAP_SHARED | MAP_ANONYMOUS, -1, 0));
-  FLOCK_CHECK(gate != MAP_FAILED, "mmap StartGate");
-  new (gate) StartGate{};
+  StartGate* gate = nullptr;
+  if (rpc_barrier) {
+    gate = static_cast<StartGate*>(mmap(
+        nullptr, sizeof(StartGate), PROT_READ | PROT_WRITE,
+        MAP_SHARED | MAP_ANONYMOUS, -1, 0));
+    FLOCK_CHECK(gate != MAP_FAILED, "mmap StartGate");
+    new (gate) StartGate{};
+  }
 
   std::vector<std::array<int, 2>> pipes(static_cast<size_t>(n_clients));
   std::vector<pid_t> kids;
   kids.reserve(static_cast<size_t>(n_clients));
-  // Stagger connects only; RPC phase waits on StartGate so thrpt reflects
-  // concurrent fan-in (paper §8.4), not serialized start windows.
+  // Stagger connects. With --rpc-barrier (fig12), RPC waits until all clients
+  // are ready; otherwise each child starts RPCs right after connect (legacy).
   const useconds_t stagger_us =
       (n_clients <= 64) ? 30000u : static_cast<useconds_t>(2'000'000u / n_clients);
   for (int i = 0; i < n_clients; ++i) {
@@ -239,7 +246,7 @@ int main(int argc, char** argv) {
   }
 
   // Release the RPC window once every client has connected and armed threads.
-  {
+  if (gate) {
     const auto t0 = clk::now();
     while (gate->ready.load(std::memory_order_acquire) < n_clients) {
       auto elapsed = std::chrono::duration<double>(clk::now() - t0).count();
@@ -322,17 +329,17 @@ int main(int argc, char** argv) {
 
   if (total_ops == 0 || max_sec <= 0) {
     std::fprintf(stderr, "[bench] no successful clients\n");
-    munmap(gate, sizeof(StartGate));
+    if (gate) munmap(gate, sizeof(StartGate));
     return 1;
   }
-  // Same aggregation as before (Σops / max client RPC wall). Valid only when
-  // clients share a synchronized RPC window (StartGate above); without that
-  // gate, stagger makes max(sec) a single-client duration and inflates thrpt.
+  // Aggregate thrpt = Σops / max(client RPC wall). With --rpc-barrier this is
+  // concurrent fan-in; without it (legacy figs) stagger can inflate the rate.
   double thrpt_mops = total_ops / max_sec / 1e6;
   std::fprintf(stderr,
-               "[bench] ok=%d/%d ops=%llu max_client_sec=%.4f mops=%.4f\n",
+               "[bench] ok=%d/%d ops=%llu max_client_sec=%.4f mops=%.4f "
+               "rpc_barrier=%d\n",
                ok_clients, n_clients, (unsigned long long)total_ops, max_sec,
-               thrpt_mops);
+               thrpt_mops, rpc_barrier ? 1 : 0);
   std::fflush(stderr);
   // CSV: tag,clients,threads,outstanding,payload,mops,med_us,p99_us
   // For fig11 large-mix, report large_size in the payload column.
@@ -340,6 +347,6 @@ int main(int argc, char** argv) {
   std::printf("%s,%d,%d,%d,%d,%.4f,%.1f,%.1f\n", tag, n_clients, threads,
               outstanding, csv_payload, thrpt_mops, meds.mean(), p99s.mean());
   std::fflush(stdout);
-  munmap(gate, sizeof(StartGate));
+  if (gate) munmap(gate, sizeof(StartGate));
   return 0;
 }
